@@ -93,13 +93,12 @@ pub fn normalize_lookup_path(raw: &str) -> String {
 
 pub fn parse_virtualdj_bpm_value(raw: &str) -> Option<f64> {
     let val = raw.trim().parse::<f64>().ok()?;
-    if (0.20..=1.50).contains(&val) {
-        Some(((60.0 / val) * 100.0).round() / 100.0)
-    } else if (35.0..=240.0).contains(&val) {
-        Some(val)
+    let bpm = if (0.20..=1.50).contains(&val) {
+        ((60.0 / val) * 100.0).round() / 100.0
     } else {
-        None
-    }
+        val
+    };
+    (45.0..=230.0).contains(&bpm).then_some(bpm)
 }
 
 pub fn normalize_key_to_camelot(raw: &str) -> Option<String> {
@@ -152,10 +151,35 @@ fn extract_attr<'a>(line: &'a str, attr: &str) -> Option<&'a str> {
     Some(&rest[..end])
 }
 
+fn is_fake_injected_cue_name(name: &str) -> bool {
+    matches!(
+        name,
+        "1. INTRO BEAT" | "2. ENTRADA (8 COMP)" | "3. DROP / CORO (16C)" | "4. SALIDA MIX (-16C)"
+    )
+}
+
+fn finalize_song(
+    map: &mut HashMap<String, VdjParsedEntry>,
+    fp: String,
+    mut entry: VdjParsedEntry,
+    scan_suspected_fake: bool,
+    has_real_start: bool,
+    beatgrid_bpm: Option<f64>,
+) {
+    if scan_suspected_fake && !has_real_start {
+        entry.bpm = None;
+        entry.key = None;
+    } else if entry.bpm.is_none() {
+        entry.bpm = beatgrid_bpm;
+    }
+    map.insert(normalize_lookup_path(&fp), entry);
+}
+
 pub fn parse_vdj_database_reader<R: BufRead>(reader: R) -> HashMap<String, VdjParsedEntry> {
     let mut map = HashMap::new();
     let mut current_path: Option<String> = None;
     let mut current = VdjParsedEntry::default();
+    let (mut scan_suspected_fake, mut has_real_start, mut beatgrid_bpm) = (false, false, None);
 
     for line_res in reader.lines() {
         let Ok(line) = line_res else { continue };
@@ -163,9 +187,17 @@ pub fn parse_vdj_database_reader<R: BufRead>(reader: R) -> HashMap<String, VdjPa
 
         if trimmed.starts_with("<Song ") {
             if let Some(fp) = current_path.take() {
-                map.insert(normalize_lookup_path(&fp), current);
+                finalize_song(
+                    &mut map,
+                    fp,
+                    current,
+                    scan_suspected_fake,
+                    has_real_start,
+                    beatgrid_bpm,
+                );
             }
             current = VdjParsedEntry::default();
+            (scan_suspected_fake, has_real_start, beatgrid_bpm) = (false, false, None);
             if let Some(fp) = extract_attr(trimmed, "FilePath=\"") {
                 let clean_orig = unescape_xml(fp).replace('\\', "/");
                 current.original_path = Some(
@@ -177,6 +209,12 @@ pub fn parse_vdj_database_reader<R: BufRead>(reader: R) -> HashMap<String, VdjPa
                 current_path = Some(fp.to_string());
             }
         } else if trimmed.starts_with("<Scan ") {
+            let vol_one = extract_attr(trimmed, "Volume=\"") == Some("1.0");
+            let has_alt = extract_attr(trimmed, "AltBpm=\"").is_some();
+            let flag_real = extract_attr(trimmed, "Flag=\"")
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|f| (f & 32_768) != 0);
+            scan_suspected_fake = vol_one && !has_alt && !flag_real;
             if let Some(bpm_s) = extract_attr(trimmed, "Bpm=\"")
                 && let Some(b) = parse_virtualdj_bpm_value(bpm_s)
             {
@@ -186,16 +224,6 @@ pub fn parse_vdj_database_reader<R: BufRead>(reader: R) -> HashMap<String, VdjPa
                 current.key = normalize_key_to_camelot(key_s);
             }
         } else if trimmed.starts_with("<Tags ") {
-            if current.bpm.is_none()
-                && let Some(bpm_s) = extract_attr(trimmed, "Bpm=\"")
-            {
-                current.bpm = parse_virtualdj_bpm_value(bpm_s);
-            }
-            if current.key.is_none()
-                && let Some(key_s) = extract_attr(trimmed, "Key=\"")
-            {
-                current.key = normalize_key_to_camelot(key_s);
-            }
             if let Some(a) = extract_attr(trimmed, "Author=\"") {
                 current.author = Some(unescape_xml(a));
             }
@@ -215,18 +243,29 @@ pub fn parse_vdj_database_reader<R: BufRead>(reader: R) -> HashMap<String, VdjPa
                 current.key = normalize_key_to_camelot(v);
             }
         } else if trimmed.starts_with("<Poi ") {
-            current.cues_count += 1;
+            if extract_attr(trimmed, "Point=\"") == Some("realStart") {
+                has_real_start = true;
+            }
+            if beatgrid_bpm.is_none()
+                && extract_attr(trimmed, "Type=\"") == Some("beatgrid")
+                && let Some(b) = extract_attr(trimmed, "Bpm=\"").and_then(parse_virtualdj_bpm_value)
+            {
+                beatgrid_bpm = Some(b);
+            }
             if current.cues.len() < 8
                 && extract_attr(trimmed, "Type=\"") == Some("cue")
                 && let Some(pos_s) =
                     extract_attr(trimmed, "Pos=\"").and_then(|s| s.parse::<f64>().ok())
             {
+                let raw_name = extract_attr(trimmed, "Name=\"").map(unescape_xml);
+                if raw_name.as_deref().is_some_and(is_fake_injected_cue_name) {
+                    continue;
+                }
+                current.cues_count += 1;
                 let num = extract_attr(trimmed, "Num=\"")
                     .and_then(|s| s.parse::<u8>().ok())
                     .unwrap_or((current.cues.len() + 1) as u8);
-                let name = extract_attr(trimmed, "Name=\"")
-                    .map(unescape_xml)
-                    .unwrap_or_else(|| format!("Cue {num}"));
+                let name = raw_name.unwrap_or_else(|| format!("Cue {num}"));
                 current.cues.push(LegacyCue {
                     num,
                     name,
@@ -236,7 +275,14 @@ pub fn parse_vdj_database_reader<R: BufRead>(reader: R) -> HashMap<String, VdjPa
         }
     }
     if let Some(fp) = current_path {
-        map.insert(normalize_lookup_path(&fp), current);
+        finalize_song(
+            &mut map,
+            fp,
+            current,
+            scan_suspected_fake,
+            has_real_start,
+            beatgrid_bpm,
+        );
     }
     map
 }

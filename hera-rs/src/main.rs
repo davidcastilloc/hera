@@ -16,40 +16,36 @@ async fn main() {
         .any(|a| a == "--mcp" || a == "mcp" || a == "serve");
 
     if let Some(path) = extract_cli_flag(&args, "--analyze") {
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                let ext = std::path::Path::new(&path)
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .unwrap_or("mp3");
-                match hera_node_rs::forensics::decode_audio_bytes(&bytes, Some(ext), 90.0) {
-                    Ok(decoded) => {
-                        let report = hera_node_rs::bpm_engine::analyze_bpm_consensus(
-                            &decoded.mono,
-                            decoded.sample_rate,
-                            None,
-                        );
-                        let structure = hera_node_rs::structure::analyze_structure_and_style(
-                            &decoded.mono,
-                            decoded.sample_rate,
-                            Some(decoded.duration_seconds),
-                            None,
-                        );
-                        println!(
-                            "{}",
-                            serde_json::to_string_pretty(&serde_json::json!({
-                                "file": path,
-                                "bpm_report": report,
-                                "structure": structure
-                            }))
-                            .unwrap()
-                        );
-                        return;
-                    }
-                    Err(e) => eprintln!("Decode error: {e}"),
-                }
+        let p = std::path::Path::new(&path);
+        match hera_node_rs::bpm_engine::v2_core::audio_ingest::load_audio_mono_native_sr(p, None) {
+            Ok(decoded) => {
+                let (trimmed, _lead, _) =
+                    hera_node_rs::bpm_engine::v2_core::multiband_onset::trim_leading_trailing_silence(
+                        &decoded.samples,
+                        decoded.sample_rate,
+                    );
+                let report = hera_node_rs::bpm_engine::analyze_bpm_consensus(
+                    trimmed,
+                    decoded.sample_rate,
+                    None,
+                );
+                let structure = hera_node_rs::structure::analyze_structure_and_style(
+                    trimmed,
+                    decoded.sample_rate,
+                    Some(decoded.duration_sec as f32),
+                    Some(report.bpm),
+                );
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "file": path,
+                        "bpm_report": report,
+                        "structure": structure
+                    }))
+                    .unwrap()
+                );
             }
-            Err(e) => eprintln!("Read error: {e}"),
+            Err(e) => eprintln!("Decode error: {e}"),
         }
         return;
     }

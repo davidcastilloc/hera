@@ -188,7 +188,7 @@ pub fn evaluate_groove_at_bpm(nov: &MultibandNovelty, cand_bpm: f64) -> GrooveSi
         } else {
             GrooveStyle::FourOnTheFloorClub
         }
-    } else if (108.0..=164.0).contains(&cand_bpm)
+    } else if (124.0..=164.0).contains(&cand_bpm)
         && guiro_sixteenth_density >= 0.75
         && kick_quarter_hit_ratio >= 0.50
     {
@@ -208,7 +208,7 @@ pub fn evaluate_groove_at_bpm(nov: &MultibandNovelty, cand_bpm: f64) -> GrooveSi
         && hist_body[6] > hist_body[4] * 1.15
     {
         GrooveStyle::BachataGroove
-    } else if veto_three_quarter_alias {
+    } else if veto_three_quarter_alias && (105.0..=152.0).contains(&cand_bpm) {
         GrooveStyle::FourOnTheFloorClub
     } else {
         GrooveStyle::GeneralGroove

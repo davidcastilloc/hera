@@ -140,36 +140,58 @@ pub fn analyze_bpm_consensus(
     };
     let res_v2 = v2_core::consensus_ai::analyze_bpm_consensus_v2(&nov_v2, hint_v2);
     let v2_bpm = res_v2.bpm as f32;
-    let is_v2_club_veto = matches!(
+    let is_v2_non_salsa_veto = matches!(
         res_v2.detected_style,
         v2_core::latin_heuristics::GrooveStyle::FourOnTheFloorClub
             | v2_core::latin_heuristics::GrooveStyle::UrbanLatinFourFourHybrid
-    );
-    let family_label = if latin_res.rhythm_family == "Tecnomerengue" {
+            | v2_core::latin_heuristics::GrooveStyle::MerengueDrive
+            | v2_core::latin_heuristics::GrooveStyle::BachataGroove
+    ) || ((114.0..=136.0).contains(&v2_bpm)
+        && res_v2.confidence >= 0.35);
+    let is_v2_salsa_tumbao =
+        res_v2.detected_style == v2_core::latin_heuristics::GrooveStyle::SalsaTumbao;
+    let has_rubato_intro = window_res
+        .anchors
+        .first()
+        .is_some_and(|a| a.seconds >= 12.0);
+    let family_label = if latin_res.rhythm_family == "Tecnomerengue"
+        && !matches!(
+            res_v2.detected_style,
+            v2_core::latin_heuristics::GrooveStyle::SalsaTumbao
+                | v2_core::latin_heuristics::GrooveStyle::FourOnTheFloorClub
+                | v2_core::latin_heuristics::GrooveStyle::UrbanLatinFourFourHybrid
+                | v2_core::latin_heuristics::GrooveStyle::BachataGroove
+        )
+        && !((76.0..=105.0).contains(&v2_bpm)
+            && res_v2.detected_style == v2_core::latin_heuristics::GrooveStyle::ReggaetonDembow
+            && res_v2.confidence >= 0.55)
+    {
         "Tecnomerengue".to_string()
-    } else if latin_res.rhythm_family == "Salsa" && !is_v2_club_veto {
+    } else if is_v2_salsa_tumbao || (latin_res.rhythm_family == "Salsa" && !is_v2_non_salsa_veto) {
         "Salsa".to_string()
     } else if res_v2.detected_style == v2_core::latin_heuristics::GrooveStyle::MerengueDrive
         && (128.0..=165.0).contains(&v2_bpm)
     {
         "Tecnomerengue".to_string()
-    } else if res_v2.detected_style == v2_core::latin_heuristics::GrooveStyle::SalsaTumbao {
-        "Salsa".to_string()
     } else {
         format!("{:?}", res_v2.detected_style)
     };
-    let acoustic_bpm =
-        if family_label == "Salsa" && (80.0..=109.0).contains(&latin_res.candidate_bpm) {
-            latin_res.candidate_bpm
-        } else if family_label == "Tecnomerengue" {
-            if (128.0..=165.0).contains(&v2_bpm) {
-                v2_bpm
-            } else {
-                latin_res.candidate_bpm
-            }
-        } else {
+    // Keep v2_core's 0.01 BPM phase-locked tempo for steady grooves; defer to Layer 3 window tracker
+    // on rubato-intro / no-kick Salsa (preserving fractional vinyl tempo) or Tecnomerengue fallback.
+    let acoustic_bpm = if family_label == "Salsa"
+        && (is_v2_salsa_tumbao || has_rubato_intro || !(76.0..=109.0).contains(&v2_bpm))
+        && (80.0..=109.0).contains(&latin_res.candidate_bpm)
+    {
+        latin_res.candidate_bpm
+    } else if family_label == "Tecnomerengue" {
+        if (128.0..=165.0).contains(&v2_bpm) {
             v2_bpm
-        };
+        } else {
+            latin_res.candidate_bpm
+        }
+    } else {
+        v2_bpm
+    };
     let final_bpm = arbitrate_bpm_consensus(acoustic_bpm, external_hint.as_ref(), &family_label);
     let v2_confidence = if family_label == "Salsa" {
         latin_res.confidence.max(res_v2.confidence)

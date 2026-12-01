@@ -202,13 +202,22 @@ fn enrich_track_with_hera_dsp(
         } else {
             decoded.duration_seconds
         };
+        let use_acoustic_dsp = !forensics.is_synthetic_tone && decoded.duration_seconds >= 12.0;
         let structure = hera_node_rs::structure::analyze_structure_and_style(
             &decoded.mono,
             decoded.sample_rate,
             Some(total_dur),
-            tag_bpm.map(|b| b as f32),
+            if use_acoustic_dsp {
+                None
+            } else {
+                tag_bpm.map(|b| b as f32)
+            },
         );
-        let final_bpm = tag_bpm.unwrap_or(structure.bpm as f64);
+        let final_bpm = if use_acoustic_dsp {
+            structure.bpm as f64
+        } else {
+            tag_bpm.unwrap_or(structure.bpm as f64)
+        };
         let v2_key = hera_node_rs::bpm_engine::v2_core::key_engine::detect_song_key_auto(
             &decoded.mono,
             decoded.sample_rate,
@@ -870,6 +879,61 @@ mod tests {
         assert_eq!(track.camelot.as_deref(), Some("8A"));
         assert!(track.hera_seal.is_some());
         assert_eq!(track.hot_cues.as_ref().map(Vec::len), Some(4));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_real_rhythmic_track_ignores_poisoned_filename_bpm_tag() {
+        let temp_dir = std::env::temp_dir().join(format!("hera_track_bpm_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        // 16s rhythmic 94 BPM pulse mislabeled as [126 BPM - 9A] (classic 4/3x poisoned filename)
+        let sr: u32 = 44_100;
+        let frames = (sr as usize) * 16;
+        let data_bytes = (frames * 4) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16_u32.to_le_bytes());
+        wav.extend_from_slice(&1_u16.to_le_bytes());
+        wav.extend_from_slice(&2_u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav.extend_from_slice(&4_u16.to_le_bytes());
+        wav.extend_from_slice(&16_u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        let beat_sec = 60.0_f64 / 94.0;
+        let mut rng: u64 = 0xD11E_9400_CAFE_u64;
+        for i in 0..frames {
+            let t = i as f64 / sr as f64;
+            let bp = t.rem_euclid(beat_sec);
+            let kick = if bp < 0.08 {
+                0.72 * (-bp * 40.0).exp() * (std::f64::consts::TAU * 60.0 * bp).sin()
+            } else {
+                0.0
+            };
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let noise = (((rng >> 32) as u32 as f64) / (u32::MAX as f64)) * 2.0 - 1.0;
+            let hat = if (bp - beat_sec * 0.5).abs() < 0.03 {
+                noise * 0.25
+            } else {
+                0.0
+            };
+            let s = ((kick + hat).clamp(-0.98, 0.98) * 32767.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        let wav_path = temp_dir.join("Don Omar - Dile [126BPM 9A].wav");
+        std::fs::write(&wav_path, &wav).unwrap();
+
+        let track = get_track_from_file(&wav_path).expect("rhythmic WAV must import cleanly");
+        let bpm = track.bpm.expect("BPM must be computed");
+        assert!(
+            (bpm - 94.0).abs() <= 1.0,
+            "DSP must detect true ~94 BPM instead of blindly trusting poisoned [126 BPM] filename, got {bpm}"
+        );
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

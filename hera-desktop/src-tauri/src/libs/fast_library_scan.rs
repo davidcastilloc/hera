@@ -159,14 +159,15 @@ fn process_batch_parallel(
                     let cues_count = pins.len();
                     track.hot_cues = Some(pins);
 
-                    if track.bpm.is_some() && track.camelot.is_some() && cues_count >= 4 {
+                    let has_verified_ext_scan = cached.bpm.is_some() && cached.key.is_some();
+                    if has_verified_ext_scan && cues_count >= 4 {
                         track.scan_level = Some(2);
-                    } else if track.bpm.is_some() && track.camelot.is_some() {
+                    } else if has_verified_ext_scan {
                         track.scan_level = Some(1);
                     } else {
                         track.scan_level = Some(0);
                     }
-                } else if track.bpm.is_some() && track.camelot.is_some() {
+                } else if cached.bpm.is_some() && cached.key.is_some() {
                     track.scan_level = Some(1);
                 } else {
                     track.scan_level = Some(0);

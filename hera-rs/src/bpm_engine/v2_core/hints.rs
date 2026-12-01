@@ -126,19 +126,38 @@ impl VirtualDjDbIndex {
             cursor = song_end;
 
             let file_path = extract_xml_attr(block, "FilePath");
-            let scan_bpm = block
-                .find("<Scan ")
-                .and_then(|pos| extract_xml_attr(&block[pos..], "Bpm"))
-                .and_then(|s| parse_virtualdj_bpm_value(&s));
-            let tags_bpm = block
-                .find("<Tags ")
-                .and_then(|pos| extract_xml_attr(&block[pos..], "Bpm"))
-                .and_then(|s| parse_virtualdj_bpm_value(&s));
-            let scan_key = block
-                .find("<Scan ")
-                .and_then(|pos| extract_xml_attr(&block[pos..], "Key"));
+            let has_real_start = block.contains("Point=\"realStart\"");
+            let scan_is_fake = block.find("<Scan ").is_some_and(|pos| {
+                let frag = &block[pos..];
+                let vol_one = extract_xml_attr(frag, "Volume").as_deref() == Some("1.0");
+                let has_alt = extract_xml_attr(frag, "AltBpm").is_some();
+                let flag_real = extract_xml_attr(frag, "Flag")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .is_some_and(|f| (f & 32_768) != 0);
+                vol_one && !has_alt && !flag_real && !has_real_start
+            });
+            let scan_bpm = if scan_is_fake {
+                None
+            } else {
+                block
+                    .find("<Scan ")
+                    .and_then(|pos| extract_xml_attr(&block[pos..], "Bpm"))
+                    .and_then(|s| parse_virtualdj_bpm_value(&s))
+            };
+            let beatgrid_bpm = if scan_is_fake {
+                None
+            } else {
+                extract_beatgrid_bpm(block)
+            };
+            let scan_key = if scan_is_fake {
+                None
+            } else {
+                block
+                    .find("<Scan ")
+                    .and_then(|pos| extract_xml_attr(&block[pos..], "Key"))
+            };
 
-            let best_bpm = scan_bpm.or(tags_bpm);
+            let best_bpm = scan_bpm.or(beatgrid_bpm);
             if best_bpm.is_none() && scan_key.is_none() {
                 continue;
             }
@@ -167,6 +186,22 @@ impl VirtualDjDbIndex {
         let fname = track_path.file_name()?.to_str()?.to_ascii_lowercase();
         self.by_filename_lower.get(&fname).and_then(|(b, _)| *b)
     }
+}
+
+fn extract_beatgrid_bpm(song_block: &str) -> Option<f64> {
+    let mut pos = 0;
+    while let Some(rel) = song_block[pos..].find("<Poi ") {
+        let frag = &song_block[pos + rel..];
+        if extract_xml_attr(frag, "Type").as_deref() == Some("beatgrid") {
+            if let Some(b) =
+                extract_xml_attr(frag, "Bpm").and_then(|s| parse_virtualdj_bpm_value(&s))
+            {
+                return Some(b);
+            }
+        }
+        pos += rel + 5;
+    }
+    None
 }
 
 fn extract_xml_attr(fragment: &str, attr_name: &str) -> Option<String> {

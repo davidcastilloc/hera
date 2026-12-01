@@ -111,13 +111,23 @@ fn decode_media_source(
     let mut left = Vec::with_capacity(max_frames.min(sample_rate as usize * 30));
     let mut right: Vec<f32> = Vec::new();
     let mut is_stereo = false;
+    let mut consecutive_decode_errors: usize = 0;
 
-    while let Ok(packet) = format.next_packet() {
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(symphonia::core::errors::Error::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(_) => break,
+        };
         if packet.track_id() != track_id {
             continue;
         }
         match decoder.decode(&packet) {
             Ok(audio_buf) => {
+                consecutive_decode_errors = 0;
                 let spec = *audio_buf.spec();
                 if spec.rate > 0 {
                     sample_rate = spec.rate;
@@ -148,6 +158,13 @@ fn decode_media_source(
                 if left.len() >= max_frames {
                     break;
                 }
+            }
+            Err(symphonia::core::errors::Error::DecodeError(_)) => {
+                consecutive_decode_errors += 1;
+                if consecutive_decode_errors > 64 {
+                    break;
+                }
+                continue;
             }
             Err(_) => break,
         }

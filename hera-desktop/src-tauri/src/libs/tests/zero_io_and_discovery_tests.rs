@@ -345,3 +345,109 @@ fn test_discover_workable_roots_from_index_groups_counts_and_ignores_junk() {
     let usb_paths: Vec<&str> = usb_roots.iter().map(|x| x.root_path.as_str()).collect();
     assert_eq!(usb_paths, vec!["/Volumes/BACKUP_USB", "/Volumes/USB_STICK"]);
 }
+
+#[test]
+fn fake_vdj_scan_with_filename_bpm_keeps_scan_level_zero_for_dsp() {
+    let dir = std::env::temp_dir().join(format!("hera_fake_vdj_{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let track_path = dir.join("Dile - Don Omar [126 BPM - 9A].wav");
+    std::fs::write(&track_path, build_test_wav_bytes(30.0)).unwrap();
+
+    let xml = format!(
+        r#"<VirtualDJ_Database Version="2023">
+  <Song FilePath="{}" FileSize="480044">
+    <Tags Author="Don Omar" Title="Dile" Bpm="0.476190" Key="Em" Flag="1" />
+    <Infos SongLength="205.0" Bitrate="320" />
+    <Scan Version="801" Bpm="0.476190" Volume="1.0" Key="Em" Flag="2" />
+    <Poi Name="1. INTRO BEAT" Pos="0.20" Num="1" Type="cue" />
+    <Poi Name="2. ENTRADA (8 COMP)" Pos="15.43" Num="2" Type="cue" />
+    <Poi Name="3. DROP / CORO (16C)" Pos="30.67" Num="3" Type="cue" />
+    <Poi Name="4. SALIDA MIX (-16C)" Pos="177.34" Num="4" Type="cue" />
+  </Song>
+</VirtualDJ_Database>"#,
+        track_path.to_string_lossy()
+    );
+    let parsed = parse_vdj_database_reader(Cursor::new(xml));
+    let mut index = ExternalDjSoftwareIndex::default();
+    for (k, entry) in parsed {
+        index.vdj_entries.insert(
+            k,
+            CachedDjSoftwareMetadata {
+                bpm: entry.bpm,
+                key: entry.key,
+                cues_count: entry.cues_count,
+                author: entry.author,
+                title: entry.title,
+                duration_sec: entry.duration_sec,
+                bitrate_kbps: entry.bitrate_kbps,
+                cues: entry.cues,
+                original_path: entry.original_path,
+            },
+        );
+    }
+
+    let imported = import_tracks_with_index(std::slice::from_ref(&track_path), &index);
+    assert_eq!(imported.len(), 1);
+    let trk = &imported[0];
+    assert_eq!(
+        trk.scan_level,
+        Some(0),
+        "track with rejected fake VDJ scan must stay at scan_level=0 even when filename has [126 BPM - 9A]"
+    );
+    assert!(
+        trk.hot_cues.as_ref().is_none_or(Vec::is_empty),
+        "injected fake 4 cues must not be imported as dj_manual"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn vdj_parser_rejects_fake_injected_scan_and_cues_and_uses_beatgrid_bpm() {
+    use crate::plugins::hera_dj::vdj_xml_parser::normalize_lookup_path;
+
+    let xml = r#"<VirtualDJ_Database Version="2023">
+  <Song FilePath="C:\Music\La Makina - Toda mi vida [126 BPM - 3A].mp3" FileSize="3810645">
+    <Tags Author="La Makina" Title="Toda mi vida" Bpm="0.476190" Key="A#m" Flag="1" />
+    <Infos SongLength="238.3" Bitrate="128" />
+    <Scan Version="801" Bpm="0.476190" Volume="1.0" Key="A#m" Flag="2" />
+    <Poi Name="1. INTRO BEAT" Pos="0.20" Num="1" Type="cue" />
+    <Poi Name="2. ENTRADA (8 COMP)" Pos="15.43" Num="2" Type="cue" />
+    <Poi Name="3. DROP / CORO (16C)" Pos="30.67" Num="3" Type="cue" />
+    <Poi Name="4. SALIDA MIX (-16C)" Pos="87.81" Num="4" Type="cue" />
+    <Poi Pos="7.31" Num="5" Type="cue" />
+  </Song>
+  <Song FilePath="C:\Music\Jerry Rivera - Desnudate Mujer [133 BPM - 10B].mp3" FileSize="6840427">
+    <Tags Author="Jerry Rivera" Title="Desnudate Mujer" Bpm="0.451128" Key="D" Flag="1" />
+    <Scan Version="801" Bpm="0.225564" AltBpm="0.913492" Volume="0.746502" Key="G" Flag="32768" />
+    <Poi Pos="0.922902" Type="beatgrid" Bpm="98.510796" />
+    <Poi Pos="19.535030" Num="5" Type="cue" />
+  </Song>
+</VirtualDJ_Database>"#;
+    let map = parse_vdj_database_reader(Cursor::new(xml));
+    let fake = map
+        .get(&normalize_lookup_path(
+            r"C:\Music\La Makina - Toda mi vida [126 BPM - 3A].mp3",
+        ))
+        .expect("fake-scanned entry must exist");
+    assert_eq!(
+        fake.bpm, None,
+        "fake Volume=1.0 scan + Tags Bpm must be rejected"
+    );
+    assert_eq!(fake.key, None, "fake Volume=1.0 scan key must be rejected");
+    assert_eq!(fake.cues.len(), 1, "only manual Cue 5 must survive");
+    assert_eq!(fake.cues[0].num, 5);
+
+    let salsa = map
+        .get(&normalize_lookup_path(
+            r"C:\Music\Jerry Rivera - Desnudate Mujer [133 BPM - 10B].mp3",
+        ))
+        .expect("Desnudate Mujer entry must exist");
+    assert!(
+        salsa.bpm.is_some_and(|b| (b - 98.51).abs() < 0.05),
+        "out-of-range Scan Bpm (266) must defer to <Poi Type=beatgrid Bpm=98.51>, got {:?}",
+        salsa.bpm
+    );
+    assert_eq!(salsa.key.as_deref(), Some("9B"));
+    assert_eq!(salsa.cues.len(), 1);
+}

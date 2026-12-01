@@ -97,6 +97,9 @@ pub fn analyze_bpm_consensus_v2(
             + 0.12 * sig.kick_quarter_hit_ratio;
 
         let parent_4_3 = bpm * (4.0 / 3.0);
+        let parent_is_club_veto = evals
+            .iter()
+            .any(|e| (e.0 - parent_4_3).abs() <= 1.6 && e.2.veto_three_quarter_alias);
         if let Some((_, _, parent_sig, _, parent_sub_e)) =
             evals.iter().find(|e| (e.0 - parent_4_3).abs() <= 1.6)
         {
@@ -110,16 +113,25 @@ pub fn analyze_bpm_consensus_v2(
                 score += 0.22;
             }
             GrooveStyle::MerengueDrive => {
-                score += 0.20;
+                let child_3_4 = bpm * 0.75;
+                let weaker_than_3_4_sub = (78.0..=104.0).contains(&child_3_4)
+                    && evals.iter().any(|e| {
+                        (e.0 - child_3_4).abs() <= 1.6
+                            && (e.4 >= *sub_e * 1.15
+                                || (sig.sub_kick_phase_score < 0.44
+                                    && e.3 >= *comp_e * 0.95
+                                    && e.4 >= *sub_e * 0.95
+                                    && e.2.sub_kick_phase_score > sig.sub_kick_phase_score + 0.04))
+                    });
+                if !weaker_than_3_4_sub {
+                    score += 0.20;
+                }
             }
             GrooveStyle::ReggaetonDembow => {
                 score += 0.21;
             }
             GrooveStyle::SalsaTumbao => {
-                let has_club_parent = evals
-                    .iter()
-                    .any(|e| (e.0 - parent_4_3).abs() <= 1.6 && e.2.veto_three_quarter_alias);
-                if !has_club_parent {
+                if !parent_is_club_veto {
                     score += 0.26;
                 }
             }
@@ -129,26 +141,88 @@ pub fn analyze_bpm_consensus_v2(
             GrooveStyle::GeneralGroove => {}
         }
 
-        if *bpm > 158.0 {
-            let half_bpm = bpm * 0.5;
-            if let Some((_, _, half_sig, _, half_sub)) =
-                evals.iter().find(|e| (e.0 - half_bpm).abs() <= 1.5)
+        // 2x octave harmonic coherence: genuine 76..104 BPM Salsa/Reggaeton fundamentals exhibit
+        // strong periodicity at both f and 2*f (152..208 BPM), unlike 4/3x cross-rhythm aliases.
+        if (76.0..=104.0).contains(bpm) && !parent_is_club_veto {
+            let oct_2x = bpm * 2.0;
+            if let Some((_, _, _, dbl_comp, dbl_sub)) =
+                evals.iter().find(|e| (e.0 - oct_2x).abs() <= 2.2)
             {
-                if matches!(
-                    half_sig.style,
-                    GrooveStyle::ReggaetonDembow | GrooveStyle::SalsaTumbao
-                ) || *half_sub >= *sub_e * 0.92
-                {
-                    score -= 0.32;
+                if *dbl_comp >= 0.80 && *dbl_sub >= 0.65 {
+                    score += 0.08;
                 }
             }
         }
-        if *bpm < 82.0 {
+
+        // 0.5x octave-locked club/afro reinforcement: 112..136 BPM Afro House & Afrobeats often
+        // drop their strongest sub-bass every 2 beats (56..68 BPM) while maintaining a steady 1.0x
+        // quarter-note pulse; grant club-equivalent weight and suppress 2/3x tresillo aliases.
+        let is_half_octave_locked =
+            |cand_bpm: f64, cand_sig: &GrooveSignature, cand_comp: f64| -> bool {
+                (112.0..=136.0).contains(&cand_bpm)
+                    && cand_comp >= 0.72
+                    && cand_sig.kick_quarter_hit_ratio >= 0.78
+                    && evals
+                        .iter()
+                        .any(|e| (e.0 - cand_bpm * 0.5).abs() <= 1.6 && e.3 >= 0.78 && e.4 >= 0.85)
+            };
+        if sig.style == GrooveStyle::GeneralGroove && is_half_octave_locked(*bpm, sig, *comp_e) {
+            score += 0.22;
+        }
+        if (74.0..=92.0).contains(bpm) {
+            let parent_3_2 = bpm * 1.5;
+            if evals.iter().any(|e| {
+                (e.0 - parent_3_2).abs() <= 1.8
+                    && (is_half_octave_locked(e.0, &e.2, e.3)
+                        || (e.2.veto_three_quarter_alias && e.3 >= 0.85 && e.4 >= *sub_e * 0.85))
+            }) {
+                score -= 0.22;
+            }
+        }
+
+        if *bpm > 155.0 {
+            let half_bpm = bpm * 0.5;
+            if let Some((_, _, half_sig, half_comp, half_sub)) =
+                evals.iter().find(|e| (e.0 - half_bpm).abs() <= 1.6)
+            {
+                let is_authentic_tecno = sig.style == GrooveStyle::MerengueDrive
+                    && *bpm <= 164.0
+                    && !matches!(
+                        half_sig.style,
+                        GrooveStyle::ReggaetonDembow | GrooveStyle::SalsaTumbao
+                    )
+                    && (*sub_e >= *half_sub * 0.90 || nov.band_ratios[3] >= 0.35);
+                if !is_authentic_tecno
+                    && (matches!(
+                        half_sig.style,
+                        GrooveStyle::ReggaetonDembow | GrooveStyle::SalsaTumbao
+                    ) || *half_sub >= *sub_e * 0.92
+                        || ((76.0..=108.0).contains(&half_bpm) && *half_comp >= *comp_e * 0.78))
+                {
+                    score -= 0.38;
+                }
+            }
+        }
+        if *bpm < 74.0 {
+            let double_bpm = bpm * 2.0;
+            if let Some((_, _, dbl_sig, dbl_comp, _)) =
+                evals.iter().find(|e| (e.0 - double_bpm).abs() <= 2.2)
+            {
+                if (*dbl_comp >= *comp_e * 0.68 && dbl_sig.kick_quarter_hit_ratio >= 0.65)
+                    || dbl_sig.veto_three_quarter_alias
+                {
+                    score -= 0.48;
+                }
+            }
+        } else if *bpm < 82.0 {
             let double_bpm = bpm * 2.0;
             if let Some((_, _, dbl_sig, _, _)) =
                 evals.iter().find(|e| (e.0 - double_bpm).abs() <= 2.2)
             {
-                if dbl_sig.guiro_sixteenth_density >= 0.65 || dbl_sig.veto_three_quarter_alias {
+                let authentic_fast_merengue = dbl_sig.style == GrooveStyle::MerengueDrive
+                    && (nov.band_ratios[3] >= 0.36 || dbl_sig.sub_kick_phase_score >= 0.56);
+                let club_double = dbl_sig.veto_three_quarter_alias && double_bpm <= 152.0;
+                if authentic_fast_merengue || club_double {
                     score -= 0.42;
                 }
             }

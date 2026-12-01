@@ -273,10 +273,10 @@ pub fn generate_virtualdj_exports(
             t.file_size_bytes
         ));
         db_xml.push_str(&format!(
-            "    <Tags Author=\"{}\" Title=\"{}\" Bpm=\"{:.2}\" Key=\"{}\" Comment=\"Hera Set: {}\"/>\n",
+            "    <Tags Author=\"{}\" Title=\"{}\" Bpm=\"{:.6}\" Key=\"{}\" Comment=\"Hera Set: {}\"/>\n",
             xml_escape(&t.artist),
             xml_escape(&full_title),
-            t.bpm,
+            beat_interval,
             xml_escape(&t.camelot),
             xml_escape(crate_name)
         ));
@@ -291,7 +291,7 @@ pub fn generate_virtualdj_exports(
         ));
         db_xml.push_str(&format!(
             "    <Poi Pos=\"{:.3}\" Type=\"beatgrid\" Bpm=\"{:.6}\"/>\n",
-            cue1_sec, beat_interval
+            cue1_sec, t.bpm
         ));
         for (c_idx, cue) in cues.iter().take(4).enumerate() {
             db_xml.push_str(&format!(
