@@ -146,7 +146,7 @@ pub fn analyze_bpm_consensus(
             | v2_core::latin_heuristics::GrooveStyle::UrbanLatinFourFourHybrid
             | v2_core::latin_heuristics::GrooveStyle::MerengueDrive
             | v2_core::latin_heuristics::GrooveStyle::BachataGroove
-    ) || ((114.0..=136.0).contains(&v2_bpm)
+    ) || ((112.0..=136.0).contains(&v2_bpm)
         && res_v2.confidence >= 0.35);
     let is_v2_salsa_tumbao =
         res_v2.detected_style == v2_core::latin_heuristics::GrooveStyle::SalsaTumbao;
@@ -165,6 +165,9 @@ pub fn analyze_bpm_consensus(
         && !((76.0..=105.0).contains(&v2_bpm)
             && res_v2.detected_style == v2_core::latin_heuristics::GrooveStyle::ReggaetonDembow
             && res_v2.confidence >= 0.55)
+        && !((84.0..=105.0).contains(&v2_bpm)
+            && res_v2.detected_style == v2_core::latin_heuristics::GrooveStyle::GeneralGroove
+            && res_v2.confidence >= 0.45)
     {
         "Tecnomerengue".to_string()
     } else if is_v2_salsa_tumbao || (latin_res.rhythm_family == "Salsa" && !is_v2_non_salsa_veto) {

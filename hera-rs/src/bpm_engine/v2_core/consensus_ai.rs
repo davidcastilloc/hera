@@ -116,12 +116,20 @@ pub fn analyze_bpm_consensus_v2(
                 let child_3_4 = bpm * 0.75;
                 let weaker_than_3_4_sub = (78.0..=104.0).contains(&child_3_4)
                     && evals.iter().any(|e| {
+                        let child_has_2x_octave = evals
+                            .iter()
+                            .any(|o| (o.0 - e.0 * 2.0).abs() <= 2.2 && o.3 >= 0.85 && o.4 >= 0.70);
                         (e.0 - child_3_4).abs() <= 1.6
                             && (e.4 >= *sub_e * 1.15
                                 || (sig.sub_kick_phase_score < 0.44
                                     && e.3 >= *comp_e * 0.95
                                     && e.4 >= *sub_e * 0.95
-                                    && e.2.sub_kick_phase_score > sig.sub_kick_phase_score + 0.04))
+                                    && e.2.sub_kick_phase_score > sig.sub_kick_phase_score + 0.04)
+                                || (!sig.veto_three_quarter_alias
+                                    && sig.sub_kick_phase_score <= 0.52
+                                    && e.3 >= *comp_e * 0.92
+                                    && e.4 >= *sub_e * 0.90
+                                    && child_has_2x_octave))
                     });
                 if !weaker_than_3_4_sub {
                     score += 0.20;
@@ -148,7 +156,9 @@ pub fn analyze_bpm_consensus_v2(
             if let Some((_, _, _, dbl_comp, dbl_sub)) =
                 evals.iter().find(|e| (e.0 - oct_2x).abs() <= 2.2)
             {
-                if *dbl_comp >= 0.80 && *dbl_sub >= 0.65 {
+                if *dbl_comp >= 0.85 && *dbl_sub >= 0.75 {
+                    score += 0.12;
+                } else if *dbl_comp >= 0.80 && *dbl_sub >= 0.65 {
                     score += 0.08;
                 }
             }
@@ -191,7 +201,8 @@ pub fn analyze_bpm_consensus_v2(
                         half_sig.style,
                         GrooveStyle::ReggaetonDembow | GrooveStyle::SalsaTumbao
                     )
-                    && (*sub_e >= *half_sub * 0.90 || nov.band_ratios[3] >= 0.35);
+                    && ((*sub_e >= *half_sub * 0.96 && nov.band_ratios[3] >= 0.31)
+                        || nov.band_ratios[3] >= 0.35);
                 if !is_authentic_tecno
                     && (matches!(
                         half_sig.style,

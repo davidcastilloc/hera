@@ -395,3 +395,98 @@ fn afro_house_125_and_merengueton_122_beat_two_thirds_tresillo_alias() {
         );
     }
 }
+
+#[test]
+fn dembow_113_not_hijacked_by_layer3_salsa_and_ballad_82_not_doubled_to_164() {
+    use hera_node_rs::bpm_engine::analyze_bpm_consensus;
+    use hera_node_rs::bpm_engine::v2_core::{
+        consensus_ai::analyze_bpm_consensus_v2, multiband_onset::extract_multiband_novelty,
+    };
+    use rustfft::FftPlanner;
+
+    // Case 1: 113 BPM Dominican Dembow (El Alfa - Singapur) with strong 56.5 half-time sub
+    // and syncopated 90 BPM vocal/percussion rhythm that previously triggered Layer 3 Salsa hijack.
+    let sr = 44_100_u32;
+    let dur = 30.0_f64;
+    let n = (dur * sr as f64) as usize;
+    let beat = 60.0 / 113.0;
+    let two_beat = beat * 2.0;
+    let mut pcm = vec![0.0_f32; n];
+    let mut rng = 0xD3EB_1130_0001_u64;
+    for (i, out) in pcm.iter_mut().enumerate() {
+        let t = i as f64 / sr as f64;
+        let b1 = t.rem_euclid(beat);
+        let b2 = t.rem_euclid(two_beat);
+        let sub_half = if b2 < 0.11 {
+            0.82 * (-b2 * 26.0).exp() * (std::f64::consts::TAU * 52.0 * b2).sin()
+        } else {
+            0.0
+        };
+        let off_p = (b1 - beat * 0.5).rem_euclid(beat);
+        let off_sub = if off_p < 0.08 {
+            0.35 * (-off_p * 34.0).exp() * (std::f64::consts::TAU * 68.0 * off_p).sin()
+        } else {
+            0.0
+        };
+        let snare = if b1 < 0.05 {
+            0.40 * (-b1 * 55.0).exp() * (std::f64::consts::TAU * 1350.0 * b1).sin()
+        } else {
+            0.0
+        };
+        // Standard Dominican dembow 3+3+2 snare syncopation at 113 BPM
+        let bar = beat * 4.0;
+        let bar_p = t.rem_euclid(bar);
+        let step16 = (bar_p / (bar / 16.0)).fract();
+        let step_idx = (bar_p / (bar / 16.0)).floor() as usize;
+        let dembow_snare = if matches!(step_idx, 3 | 6 | 11 | 14) && step16 < 0.45 {
+            0.34 * (1.0 - step16 / 0.45).powi(2) * (std::f64::consts::TAU * 1950.0 * t).sin()
+        } else {
+            0.0
+        };
+        let air = lcg_next(&mut rng) * 0.08;
+        *out = (sub_half + off_sub + snare + dembow_snare + air).clamp(-0.98, 0.98) as f32;
+    }
+    let full_113 = analyze_bpm_consensus(&pcm, sr, None);
+    assert!(
+        ((full_113.bpm as f64) - 113.0).abs() <= 1.2,
+        "113 BPM Dembow must not be hijacked by Layer 3 Salsa, got {:.2} ({})",
+        full_113.bpm,
+        full_113.detected_rhythm_family
+    );
+
+    // Case 2: 82 BPM slow ballad/ranchera (Ana Gabriel - El Cigarrillo) with strong 8th-note
+    // guitar/mid pulse at 164 BPM but low high-band guira energy (band_ratios[3] < 0.32).
+    let beat82 = 60.0 / 82.0;
+    let eighth82 = beat82 * 0.5;
+    let mut pcm82 = vec![0.0_f32; n];
+    let mut rng2 = 0xBA11_AD82_0001_u64;
+    for (i, out) in pcm82.iter_mut().enumerate() {
+        let t = i as f64 / sr as f64;
+        let b1 = t.rem_euclid(beat82);
+        let e1 = t.rem_euclid(eighth82);
+        let bass = if b1 < 0.14 {
+            0.78 * (-b1 * 18.0).exp() * (std::f64::consts::TAU * 72.0 * b1).sin()
+        } else {
+            0.0
+        };
+        let guitar_8th = if e1 < 0.08 {
+            0.52 * (-e1 * 32.0).exp() * (std::f64::consts::TAU * 420.0 * e1).sin()
+                + 0.30 * (-e1 * 42.0).exp() * (std::f64::consts::TAU * 1100.0 * e1).sin()
+        } else {
+            0.0
+        };
+        // Low broadband shimmer keeps guiro_sixteenth_density=1.0 while band_ratios[3] stays < 0.30
+        let shimmer = lcg_next(&mut rng2) * 0.04;
+        *out = (bass + guitar_8th + shimmer).clamp(-0.98, 0.98) as f32;
+    }
+    let mut planner = FftPlanner::<f32>::new();
+    let nov82 = extract_multiband_novelty(&pcm82, sr, 0.0, &mut planner);
+    let v2_82 = analyze_bpm_consensus_v2(&nov82, None);
+    assert!(
+        (v2_82.bpm - 82.0).abs() <= 1.2,
+        "82 BPM slow ballad without guira must not double to 164 BPM, got {:.2} ({:?}, hi_ratio={:.3})",
+        v2_82.bpm,
+        v2_82.detected_style,
+        nov82.band_ratios[3]
+    );
+}
