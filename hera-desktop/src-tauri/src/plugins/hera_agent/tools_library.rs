@@ -1,29 +1,7 @@
 use super::*;
 
-fn camelot_sort_tuple(camelot: &str) -> (i32, u8) {
-    let trimmed = camelot.trim().to_ascii_uppercase();
-    let mode = match trimmed.chars().last() {
-        Some('A') => 0,
-        Some('B') => 1,
-        _ => 2,
-    };
-    let num = trimmed
-        .trim_end_matches(['A', 'B'])
-        .parse::<i32>()
-        .unwrap_or(99);
-    (num, mode)
-}
-
 pub(super) fn sort_tracks_harmonically(tracks: &mut [Track]) {
-    tracks.sort_by(|a, b| {
-        let ca = camelot_sort_tuple(a.camelot.as_deref().unwrap_or("8A"));
-        let cb = camelot_sort_tuple(b.camelot.as_deref().unwrap_or("8A"));
-        ca.cmp(&cb).then_with(|| {
-            let ba = a.bpm.unwrap_or(124.0);
-            let bb = b.bpm.unwrap_or(124.0);
-            ba.partial_cmp(&bb).unwrap_or(std::cmp::Ordering::Equal)
-        })
-    });
+    crate::libs::db_agent_queries::sort_tracks_by_genre_block_and_camelot(tracks);
 }
 
 pub(super) async fn execute_library_tool<R: Runtime>(

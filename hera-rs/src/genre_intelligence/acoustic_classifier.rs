@@ -35,11 +35,10 @@ pub fn classify_by_acoustic_prior(sig: &AcousticRhythmSignature) -> (BoothGenreF
         return (BoothGenreFamily::Tecnomerengue, 0.74);
     }
 
-    // Salsa family: 80..=112 BPM with prominent clave/tumbao and low sub-kick dominance
-    if (80.0..=112.0).contains(&bpm)
-        && (groove.contains("salsa")
-            || (sig.perc_clave_ratio >= 0.20 && sig.sub_kick_ratio <= 0.28))
-    {
+    // Salsa family: only trust explicit SalsaTumbao groove signature in 80..=112 BPM.
+    // Never classify generic mastered 80..112 BPM audio via `sub_kick_ratio <= 0.28` because
+    // normalized studio masters carry `0.05..0.12` sub_kick across Reggaeton, Ballads, and Pop.
+    if (80.0..=112.0).contains(&bpm) && groove.contains("salsatumbao") {
         let fam = if sig.energy_score >= 0.82 {
             BoothGenreFamily::SalsaBravaChoque
         } else {

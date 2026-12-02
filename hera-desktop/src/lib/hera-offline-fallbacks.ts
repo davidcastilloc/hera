@@ -244,47 +244,44 @@ export function prepareSetSpinePayload(
     byBpm[Math.floor(byBpm.length * 0.7)] ?? byBpm[0],
     byBpm[Math.floor(byBpm.length * 0.4)] ?? byBpm[0],
   ];
-  const anchorSpec: Array<[string, number, string]> =
-    tracks.length >= 3
-      ? [
-          [open.id, 0, 'opening'],
-          [peak.id, 0.65, 'peak_hour'],
-          [close.id, 1, 'closing'],
-        ]
-      : [];
-  const anchors = anchorSpec.map(([track_id, target_position_pct, role]) => ({
-    track_id,
-    target_position_pct,
-    role,
-  }));
   const candidates = tracks.map((t) => ({
     track_id: t.id,
     title: t.title,
-    artist: t.artists.join(', ') || 'Unknown Artist',
+    artist: t.artists.join(', ') || t.album_artist || '',
+    file_path: t.path || '',
+    duration_seconds: Math.max(30, t.duration || 210),
     bpm: t.bpm ?? 124.0,
     camelot_key: t.camelot ?? '8A',
-    energy_score: t.energy ?? 0.82,
-    punch_index: 0.78,
-    groove_type: 'four_on_the_floor_club',
-    top_subgenre: t.genres[0] || 'Afro House / Club',
-    phrase_in_seconds: 15.0,
-    mix_out_seconds: Math.max(60, (t.duration || 210) - 30),
-    quality_score: 96.5,
-    is_local: true,
+    energy_score: t.energy ?? 0.78,
+    punch_index: 0.68,
+    groove_type: 'GeneralGroove',
+    top_subgenre: t.genres[0] || '',
+    has_intro_vocals: false,
+    has_outro_vocals: false,
+    embedding_64d: [],
+    hot_cues: [],
   }));
   const cNum = (k?: string | null) => Number.parseInt(k ?? '8', 10) || 8;
+  const folderKey = (t: T.Track) => {
+    const g = t.genres[0]?.trim().toLowerCase();
+    if (g) return g;
+    const parts = (t.path || '').replace(/\\/g, '/').split('/');
+    return (parts[parts.length - 2] || '').toLowerCase();
+  };
   const fallbackIds = [...tracks]
     .sort(
       (a, b) =>
-        cNum(a.camelot) - cNum(b.camelot) || (a.bpm ?? 124) - (b.bpm ?? 124),
+        folderKey(a).localeCompare(folderKey(b)) ||
+        cNum(a.camelot) - cNum(b.camelot) ||
+        (a.bpm ?? 124) - (b.bpm ?? 124),
     )
     .map((t) => t.id);
   return {
     request: {
-      brief: 'Hera 2-Opt TSP Set Spine Optimization',
+      brief: 'Hera 2-Opt TSP Pure Genre Blocks',
       energy_arc: energyArc,
       max_tracks: tracks.length,
-      anchors,
+      anchors: [],
       custom_energy_curve: [],
       candidates,
     },
@@ -293,7 +290,7 @@ export function prepareSetSpinePayload(
       peakTitle: peak.title,
       closingTitle: close.title,
     },
-    anchorCount: anchors.length,
+    anchorCount: 0,
     fallbackIds,
   };
 }

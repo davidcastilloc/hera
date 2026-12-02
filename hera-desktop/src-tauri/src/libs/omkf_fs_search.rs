@@ -7,6 +7,10 @@ use hera_ipc::dj_types::{FolderCrateDetail, FolderCrateSummary, OmkfFsTrackDto};
 use hera_node_rs::genre_intelligence::normalize_ascii_lower;
 use hera_node_rs::synergy::{compute_bpm_synergy, compute_camelot_synergy};
 
+use super::db_agent_queries::{
+    HarmonicSourceTrack, is_genre_pair_compatible_strict, parse_harmonic_source_genre,
+};
+
 use super::omkf_fs_catalog::CatalogInner;
 use super::omkf_fs_hydrate::CatalogTrackRecord;
 
@@ -28,25 +32,26 @@ fn collapse_repeated_chars(s: &str) -> String {
     out
 }
 
+const TITLE_NOISE: [&str; 13] = [
+    "(official video)",
+    "[official video]",
+    "(video oficial)",
+    "[video oficial]",
+    "(official music video)",
+    "(official audio)",
+    "[official audio]",
+    "(lyric video)",
+    "(lyrics)",
+    "[hd]",
+    "(hd)",
+    "[4k]",
+    "(4k)",
+];
+
 fn clean_title_slug(raw: &str) -> String {
     let mut s = raw.to_string();
-    for noise in [
-        "(official video)",
-        "[official video]",
-        "(video oficial)",
-        "[video oficial]",
-        "(official music video)",
-        "(official audio)",
-        "[official audio]",
-        "(lyric video)",
-        "(lyrics)",
-        "[hd]",
-        "(hd)",
-        "[4k]",
-        "(4k)",
-    ] {
-        let low = s.to_ascii_lowercase();
-        if let Some(pos) = low.find(noise) {
+    for noise in TITLE_NOISE {
+        if let Some(pos) = s.to_ascii_lowercase().find(noise) {
             s.replace_range(pos..pos + noise.len(), " ");
         }
     }
@@ -68,12 +73,10 @@ pub(crate) fn folder_priority_score(path_str: &str, scan_level: i8) -> i32 {
     let mut score = i32::from(scan_level.max(0)) * 20;
     if p.contains("recycle") || p.contains("trash") || p.contains("quarantine") {
         score -= 1000;
-    } else if p.contains("backup")
-        || p.contains("respaldo")
-        || p.contains("archivo")
-        || p.contains("/old/")
+    } else if ["backup", "respaldo", "archivo", "/old/", "_old"]
+        .iter()
+        .any(|k| p.contains(k))
         || p.ends_with("/old")
-        || p.contains("_old")
     {
         score -= 500;
     } else if p.contains("_usb") || p.contains("usb_pioneer") || p.contains("/export") {
@@ -251,22 +254,12 @@ pub(crate) fn search_catalog_deduplicated(
         tokens.iter().all(|tok| hay.contains(tok))
     });
     let mut winners = deduplicate_records(&inner.tracks_by_id, matched);
-    winners.sort_by(|a, b| {
-        let pa = folder_priority_score(&a.dto.path, a.dto.scan_level);
-        let pb = folder_priority_score(&b.dto.path, b.dto.scan_level);
-        pb.cmp(&pa)
-            .then_with(|| {
-                a.dto
-                    .artist
-                    .to_ascii_lowercase()
-                    .cmp(&b.dto.artist.to_ascii_lowercase())
-            })
-            .then_with(|| {
-                a.dto
-                    .title
-                    .to_ascii_lowercase()
-                    .cmp(&b.dto.title.to_ascii_lowercase())
-            })
+    winners.sort_by_cached_key(|r| {
+        (
+            std::cmp::Reverse(folder_priority_score(&r.dto.path, r.dto.scan_level)),
+            r.dto.artist.to_ascii_lowercase(),
+            r.dto.title.to_ascii_lowercase(),
+        )
     });
     winners.truncate(limit);
     let dtos = winners.into_iter().map(|r| r.dto.clone()).collect();
@@ -277,14 +270,32 @@ pub(crate) fn search_catalog_deduplicated(
     )
 }
 
+fn rec_tuple(r: &CatalogTrackRecord) -> HarmonicSourceTrack<'_> {
+    (
+        r.dto.artist.as_str(),
+        r.dto.title.as_str(),
+        r.dto.path.as_str(),
+        r.genre_family.as_deref(),
+        (r.era_year > 0).then_some(r.era_year),
+    )
+}
+
 pub(crate) fn query_harmonic_candidates(
     inner: &CatalogInner,
     spec: &str,
     limit: usize,
 ) -> Option<FolderCrateDetail> {
-    let (bpm_s, cam_s) = spec.split_once(':').unwrap_or((spec, ""));
-    let target_bpm = bpm_s.trim().parse::<f32>().unwrap_or(0.0);
-    let target_cam = cam_s.trim();
+    let mut parts = spec.splitn(3, ':');
+    let target_bpm = parts
+        .next()
+        .unwrap_or("")
+        .trim()
+        .parse::<f32>()
+        .unwrap_or(0.0);
+    let target_cam = parts.next().unwrap_or("").trim();
+    let hint = parts.next().unwrap_or("").trim();
+    let source_prof =
+        parse_harmonic_source_genre(hint, inner.tracks_by_id.get(hint).map(rec_tuple));
     let deduped = deduplicate_records(
         &inner.tracks_by_id,
         inner.tracks_by_id.values().filter(|r| {
@@ -297,8 +308,14 @@ pub(crate) fn query_harmonic_candidates(
         .into_iter()
         .filter_map(|r| {
             let cand_bpm = r.dto.bpm.unwrap_or(0.0) as f32;
-            if target_bpm > 0.0 && cand_bpm <= 0.0 {
+            if (!hint.is_empty() && r.dto.id == hint) || (target_bpm > 0.0 && cand_bpm <= 0.0) {
                 return None;
+            }
+            if let Some(ref src) = source_prof {
+                let (a, t, p, g, e) = rec_tuple(r);
+                if !is_genre_pair_compatible_strict(src, a, t, p, g, e) {
+                    return None;
+                }
             }
             let cam_score = if target_cam.is_empty() {
                 0.85

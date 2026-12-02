@@ -11,6 +11,7 @@ use hera_node_rs::scanner::omkf_capsule as omkf;
 use uuid::Uuid;
 
 use super::database::SUPPORTED_TRACKS_EXTENSIONS;
+use super::db_agent_queries::resolve_effective_genre_profile;
 use super::fast_library_scan::{LoadedFolderOmkfRow, parse_crate_md_sections};
 use super::omkf_fs_capsule_upsert::{norm_cmp_key, parse_filename_dj_hints};
 use super::omkf_sync::DiskEntrySeal;
@@ -132,15 +133,12 @@ pub(crate) fn hydrate_directory(
         });
         let stem = fpath.file_stem().and_then(|s| s.to_str()).unwrap_or(&fname);
         let fb = parse_filename_dj_hints(stem);
-        let ext_vid = fpath
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "mp4" | "m4v" | "mov" | "webm" | "mkv"
-                )
-            });
+        let ext_vid = fpath.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "mp4" | "m4v" | "mov" | "webm" | "mkv"
+            )
+        });
         let rec = match by_name.get(&fname.to_ascii_lowercase()) {
             Some(e) => build_slot_record(crate_id, &disp, &fname, &fpath, tid, e, fb, ext_vid),
             None => build_live_record(crate_id, &disp, &fname, &fpath, tid, stem, fb, ext_vid),
@@ -214,17 +212,21 @@ fn build_live_record(
     fb: (String, String, Option<f64>, Option<String>),
     ext_vid: bool,
 ) -> CatalogTrackRecord {
+    let path_s = fpath.to_string_lossy().into_owned();
+    let title_s = if fb.1.is_empty() {
+        stem.to_string()
+    } else {
+        fb.1
+    };
+    let prof = resolve_effective_genre_profile(&fb.0, &title_s, &[], &path_s, None, None);
+    let gen_opt = (prof.family != BoothGenreFamily::Unknown).then_some(prof.family_name);
     CatalogTrackRecord {
         dto: OmkfFsTrackDto {
             id: tid,
             crate_id: cid.to_string(),
-            path: fpath.to_string_lossy().into_owned(),
+            path: path_s,
             file_name: fname.to_string(),
-            title: if fb.1.is_empty() {
-                stem.to_string()
-            } else {
-                fb.1
-            },
+            title: title_s,
             artist: fb.0,
             album: disp.to_string(),
             duration_sec: 0,
@@ -245,8 +247,8 @@ fn build_live_record(
         },
         partial_hash_64kb: [0; 16],
         folder_display_name: disp.to_string(),
-        genre_family: None,
-        era_year: 0,
+        genre_family: gen_opt,
+        era_year: prof.inferred_era_year,
         lufs: None,
         entry_bpm: None,
         exit_bpm: None,
@@ -287,24 +289,31 @@ fn build_slot_record(
         })
         .collect();
     let lufs = (s.lufs_x100 > -6900).then(|| f64::from(s.lufs_x100) / 100.0);
-    let fam = BoothGenreFamily::from_code(s.genre_family_code);
+    let stored_fam = BoothGenreFamily::from_code(s.genre_family_code);
+    let stored_str = (stored_fam != BoothGenreFamily::Unknown).then(|| stored_fam.as_str());
+    let path_s = fpath.to_string_lossy().into_owned();
+    let title_s = if e.title.trim().is_empty() {
+        fb.1
+    } else {
+        e.title.clone()
+    };
+    let artist_s = if e.artist.trim().is_empty() {
+        fb.0
+    } else {
+        e.artist.clone()
+    };
+    let era_h = (s.inferred_era_year > 0).then_some(s.inferred_era_year);
+    let prof =
+        resolve_effective_genre_profile(&artist_s, &title_s, &[], &path_s, stored_str, era_h);
     let fl = |b: u16| (s.flags_bits & b) != 0;
     CatalogTrackRecord {
         dto: OmkfFsTrackDto {
             id: tid,
             crate_id: cid.to_string(),
-            path: fpath.to_string_lossy().into_owned(),
+            path: path_s,
             file_name: fname.to_string(),
-            title: if e.title.trim().is_empty() {
-                fb.1
-            } else {
-                e.title.clone()
-            },
-            artist: if e.artist.trim().is_empty() {
-                fb.0
-            } else {
-                e.artist.clone()
-            },
+            title: title_s,
+            artist: artist_s,
             album: disp.to_string(),
             duration_sec: u32::from(s.duration_sec_u16),
             bpm: (s.bpm_x100 > 0)
@@ -331,8 +340,8 @@ fn build_slot_record(
         },
         partial_hash_64kb: s.partial_hash_64kb,
         folder_display_name: disp.to_string(),
-        genre_family: (fam != BoothGenreFamily::Unknown).then(|| fam.as_str().to_string()),
-        era_year: s.inferred_era_year,
+        genre_family: (prof.family != BoothGenreFamily::Unknown).then_some(prof.family_name),
+        era_year: prof.inferred_era_year,
         lufs,
         entry_bpm: (s.entry_bpm_x100 > 0).then(|| f64::from(s.entry_bpm_x100) / 100.0),
         exit_bpm: (s.exit_bpm_x100 > 0).then(|| f64::from(s.exit_bpm_x100) / 100.0),

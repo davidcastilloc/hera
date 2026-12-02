@@ -199,8 +199,11 @@ export async function searchAllFoldersDeduplicated(
 export async function queryHarmonicCandidates(
   bpm: number,
   camelot: string,
+  sourceTrackIdOrGenre?: string,
 ): Promise<Track[]> {
-  const res = await readFolderCrate(`__harmonic__:${bpm}:${camelot}`);
+  const hint = sourceTrackIdOrGenre?.trim();
+  const spec = hint ? `${bpm}:${camelot}:${hint}` : `${bpm}:${camelot}`;
+  const res = await readFolderCrate(`__harmonic__:${spec}`);
   return res?.tracks ?? [];
 }
 

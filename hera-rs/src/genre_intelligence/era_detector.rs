@@ -56,8 +56,11 @@ pub fn compute_genre_era_compatibility(
     b: &GenreEraProfile,
     allow_crossover: bool,
 ) -> f32 {
+    if a.family == BoothGenreFamily::Unknown && b.family == BoothGenreFamily::Unknown {
+        return 0.75;
+    }
     if a.family == BoothGenreFamily::Unknown || b.family == BoothGenreFamily::Unknown {
-        return 0.90;
+        return if allow_crossover { 0.60 } else { 0.30 };
     }
     if a.is_transition_candidate || b.is_transition_candidate {
         return 0.88;

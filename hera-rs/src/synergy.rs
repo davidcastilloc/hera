@@ -332,6 +332,9 @@ fn evaluate_transition_core(
         let prof_a = resolve_candidate_genre_profile(a, hint_a);
         let prof_b = resolve_candidate_genre_profile(b, hint_b);
         let compat = compute_genre_era_compatibility(&prof_a, &prof_b, crossover_mode);
+        let block_a = prof_a.family.macro_block_key();
+        let block_b = prof_b.family.macro_block_key();
+        let is_bridge = prof_a.is_transition_candidate || prof_b.is_transition_candidate;
         if compat < 0.50 {
             total_synergy = (total_synergy * (0.12 + 0.88 * compat)).clamp(0.0, 1.0);
             genre_note = format!(
@@ -341,6 +344,16 @@ fn evaluate_transition_core(
                 prof_b.family_name,
                 prof_b.inferred_era_year
             );
+        } else if !is_bridge && block_a != 0 && block_b != 0 {
+            if block_a == block_b {
+                total_synergy = (total_synergy + 0.08).clamp(0.0, 1.0);
+            } else {
+                total_synergy = (total_synergy * 0.42).clamp(0.0, 1.0);
+                genre_note = format!(
+                    " [CAMBIO BLOQUE: {} -> {}]",
+                    prof_a.display_label, prof_b.display_label
+                );
+            }
         }
         if (prof_a.is_transition_candidate || prof_b.is_transition_candidate)
             && ((out_bpm_a - a.bpm).abs() > 0.5 || (in_bpm_b - b.bpm).abs() > 0.5)
@@ -724,6 +737,24 @@ fn optimize_crate_with_spine_internal(
     let sequence: Vec<CrateTrackCandidate> =
         order.iter().map(|&idx| candidates[idx].clone()).collect();
 
+    assemble_optimized_crate_result(
+        brief,
+        energy_arc,
+        sequence,
+        pinned_slots,
+        target_energy,
+        rules,
+    )
+}
+
+fn assemble_optimized_crate_result(
+    brief: &str,
+    energy_arc: &str,
+    sequence: Vec<CrateTrackCandidate>,
+    pinned_slots: Vec<usize>,
+    target_energy: Vec<f32>,
+    rules: Option<&DjCurationRuleSet>,
+) -> OptimizedCrateResult {
     let mut transitions = Vec::with_capacity(sequence.len().saturating_sub(1));
     let mut sum_syn = 0.0_f32;
     let mut harmonic_hits = 0usize;
@@ -761,7 +792,10 @@ fn optimize_crate_with_spine_internal(
         sum_syn / n_trans
     };
     let energy_adherence = (0..sequence.len())
-        .map(|i| 1.0 - (sequence[i].energy_score - target_energy[i]).abs())
+        .map(|i| {
+            let target_e = target_energy.get(i).copied().unwrap_or(0.75);
+            1.0 - (sequence[i].energy_score - target_e).abs()
+        })
         .sum::<f32>()
         / (sequence.len().max(1) as f32);
     let harmonic_pct = if transitions.is_empty() {
@@ -803,6 +837,71 @@ fn optimize_crate_with_spine_internal(
         rekordbox_xml_export,
         set_guide_markdown,
     }
+}
+
+fn optimize_crossover_genre_blocks(
+    brief: &str,
+    energy_arc: &str,
+    candidates: Vec<CrateTrackCandidate>,
+    max_tracks: Option<usize>,
+    spine: &SetSpineConfig,
+    rules: &DjCurationRuleSet,
+) -> OptimizedCrateResult {
+    let mut buckets: HashMap<u8, Vec<CrateTrackCandidate>> = HashMap::new();
+    for track in candidates {
+        let prof = resolve_candidate_genre_profile(&track, rules.track_hints.get(&track.track_id));
+        buckets
+            .entry(prof.family.macro_block_key())
+            .or_default()
+            .push(track);
+    }
+    let mut ordered_blocks: Vec<(u8, f32, Vec<CrateTrackCandidate>)> = buckets
+        .into_iter()
+        .map(|(block_key, tracks)| {
+            let mut bpms: Vec<f32> = tracks.iter().map(|t| t.bpm).collect();
+            bpms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let med_bpm = bpms.get(bpms.len() / 2).copied().unwrap_or(120.0);
+            (block_key, med_bpm, tracks)
+        })
+        .collect();
+    ordered_blocks.sort_by(|a, b| {
+        let ua = a.0 == 0;
+        let ub = b.0 == 0;
+        ua.cmp(&ub)
+            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let total_avail: usize = ordered_blocks.iter().map(|(_, _, v)| v.len()).sum();
+    let limit = max_tracks.unwrap_or(total_avail).min(total_avail);
+    let mut combined = Vec::with_capacity(limit);
+    let mut remaining = limit;
+    for (_, _, block_tracks) in ordered_blocks {
+        if remaining == 0 {
+            break;
+        }
+        let take_n = block_tracks.len().min(remaining);
+        let block_res = optimize_crate_with_spine_internal(
+            brief,
+            energy_arc,
+            block_tracks,
+            Some(take_n),
+            &SetSpineConfig::default(),
+            Some(rules),
+        );
+        remaining = remaining.saturating_sub(block_res.sequence.len());
+        combined.extend(block_res.sequence);
+    }
+    let target_energy =
+        compute_target_energy_curve(combined.len(), energy_arc, &spine.custom_energy_curve);
+    assemble_optimized_crate_result(
+        brief,
+        energy_arc,
+        combined,
+        Vec::new(),
+        target_energy,
+        Some(rules),
+    )
 }
 
 fn resolve_target_genre_era_profile(
@@ -929,14 +1028,27 @@ pub fn optimize_crate_with_dj_rules(
             }
         }
     }
-    let base_res = optimize_crate_with_spine_internal(
-        brief,
-        energy_arc,
-        workable_candidates,
-        max_tracks,
-        &modified_spine,
-        Some(rules),
-    );
+    let use_genre_blocks =
+        rules.crossover_mode && modified_spine.anchors.is_empty() && workable_candidates.len() > 2;
+    let base_res = if use_genre_blocks {
+        optimize_crossover_genre_blocks(
+            brief,
+            energy_arc,
+            workable_candidates,
+            max_tracks,
+            &modified_spine,
+            rules,
+        )
+    } else {
+        optimize_crate_with_spine_internal(
+            brief,
+            energy_arc,
+            workable_candidates,
+            max_tracks,
+            &modified_spine,
+            Some(rules),
+        )
+    };
 
     let mut golden_pairs_locked = 0usize;
     if base_res.sequence.len() >= 2 {

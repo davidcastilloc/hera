@@ -124,7 +124,11 @@ export function useTransitionStudio() {
   useEffect(() => {
     if (tracks.length === 0) {
       const load = isTauri()
-        ? queryHarmonicCandidates(originBpm, originCamelot).then((cands) =>
+        ? queryHarmonicCandidates(
+            originBpm,
+            originCamelot,
+            originTrackId || undefined,
+          ).then((cands) =>
             cands.length > 0 ? cands : searchAllFoldersDeduplicated(''),
           )
         : DatabaseBridge.getAllTracks();
@@ -136,7 +140,7 @@ export function useTransitionStudio() {
         })
         .catch(() => {});
     }
-  }, [originBpm, originCamelot, tracks.length]);
+  }, [originBpm, originCamelot, originTrackId, tracks.length]);
 
   useEffect(() => {
     let cancelled = false;

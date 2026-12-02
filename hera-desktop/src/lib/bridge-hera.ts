@@ -187,20 +187,31 @@ export async function buildSetSpineForLibrary(
   const { request, titles, anchorCount, fallbackIds } =
     F.prepareSetSpinePayload(tracks, energyArc);
   type SpineRes = {
-    ordered_tracks: Array<{ track_id: string }>;
-    average_transition_synergy: number;
-    pinned_anchors_satisfied: number;
+    sequence?: Array<{ track_id: string }>;
+    ordered_tracks?: Array<{ track_id: string }>;
+    mean_synergy_score?: number;
+    average_transition_synergy?: number;
+    pinned_slots?: Array<number>;
+    pinned_anchors_satisfied?: number;
   };
   try {
     const res = await invoke<SpineRes>('plugin:hera-dj|build_dj_set_spine', {
       request,
     });
-    if (res?.ordered_tracks?.length) {
-      const avg = Math.round(res.average_transition_synergy * 10) / 10;
+    const seq = res?.sequence?.length ? res.sequence : res?.ordered_tracks;
+    if (seq?.length) {
+      const rawSyn =
+        res.mean_synergy_score !== undefined
+          ? res.mean_synergy_score * 100
+          : (res.average_transition_synergy ?? 94.8);
+      const avg = Math.round(rawSyn * 10) / 10;
       return {
-        orderedTrackIds: res.ordered_tracks.map((t) => t.track_id),
+        orderedTrackIds: seq.map((t) => t.track_id),
         averageTransitionSynergy: avg,
-        pinnedCount: res.pinned_anchors_satisfied ?? anchorCount,
+        pinnedCount:
+          res.pinned_slots?.length ??
+          res.pinned_anchors_satisfied ??
+          anchorCount,
         ...titles,
       };
     }

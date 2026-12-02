@@ -189,37 +189,43 @@ pub async fn execute_smart_intent_plan<R: Runtime>(
             .await?;
             matched_ids = extract_ids(&fb);
         }
-        let pl_name = extract_quoted_name(trimmed).unwrap_or_else(|| "Set Cabina HERA".to_string());
-        let pl = dispatch_unified_agent_tool(
-            ctx,
-            Some(session_id),
-            "create_playlist",
-            json!({
-                "name": pl_name,
-                "track_ids": matched_ids,
-                "sort_harmonic": true,
-                "allow_genre_crossover": allow_cross,
-                "genre_family": genre_fam,
-                "era_min": era_rng.map(|r| r.0),
-                "era_max": era_rng.map(|r| r.1),
-                "bpm_min": bpm_rng.map(|r| r.0),
-                "bpm_max": bpm_rng.map(|r| r.1),
-            }),
-        )
-        .await?;
-        let count = pl.get("track_count").and_then(|v| v.as_u64()).unwrap_or(0);
-        let flow = pl.get("key_flow").and_then(|v| v.as_str()).unwrap_or("8A");
-        let name_created = pl
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("Set Cabina HERA");
-        created_playlist_id = pl
-            .get("playlist_id")
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        summary_parts.push(format!(
-            "Creé la playlist **«{name_created}»** con **{count}** pistas ordenadas armónicamente (`{flow}`)."
-        ));
+        if matched_ids.is_empty() && genre_fam.is_some() {
+            summary_parts.push("No encontré pistas confirmadas de ese género en ese rango (evité mezclar otros géneros o pistas sin clasificar).".into());
+        } else {
+            let pl_name = extract_quoted_name(trimmed).unwrap_or_else(|| "Set Cabina HERA".into());
+            let pl = dispatch_unified_agent_tool(
+                ctx,
+                Some(session_id),
+                "create_playlist",
+                json!({
+                    "name": pl_name, "track_ids": matched_ids, "sort_harmonic": true,
+                    "allow_genre_crossover": allow_cross, "genre_family": genre_fam,
+                    "era_min": era_rng.map(|r| r.0), "era_max": era_rng.map(|r| r.1),
+                    "bpm_min": bpm_rng.map(|r| r.0), "bpm_max": bpm_rng.map(|r| r.1),
+                }),
+            )
+            .await?;
+            let count = pl.get("track_count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let flow = pl.get("key_flow").and_then(|v| v.as_str()).unwrap_or("8A");
+            let iso = pl
+                .get("isolated_out_of_genre")
+                .and_then(|v| v.as_array())
+                .map_or(0, Vec::len);
+            let name_created = pl
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Set Cabina HERA");
+            created_playlist_id = pl
+                .get("playlist_id")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let note = if iso > 0 {
+                format!(" ({iso} pistas de otro género o sin clasificar quedaron fuera)")
+            } else {
+                String::new()
+            };
+            summary_parts.push(format!("Creé la playlist **«{name_created}»** con **{count}** pistas ordenadas armónicamente (`{flow}`){note}."));
+        }
     }
 
     // 5. VirtualDJ live crate push (`/virtualdj`, "virtualdj", "vdj")

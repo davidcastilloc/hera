@@ -1355,13 +1355,15 @@ pub(crate) async fn curate_tracks_with_dj_rules(
             t.album_artist.clone()
         };
         let era_hint = t.inferred_era_year.map(|y| y as u16).or(t.year);
-        let prof =
-            classify_track_genre_and_era(&artist, &t.title, &t.genres, &t.path, era_hint, None);
-        let fam_code = t
-            .inferred_genre_family
-            .as_deref()
-            .and_then(|n| (0..=14_u8).find(|&c| BoothGenreFamily::from_code(c).as_str() == n))
-            .unwrap_or(prof.family_code);
+        let prof = crate::libs::db_agent_queries::resolve_effective_genre_profile(
+            &artist,
+            &t.title,
+            &t.genres,
+            &t.path,
+            t.inferred_genre_family.as_deref(),
+            era_hint,
+        );
+        let fam_code = prof.family_code;
         hints.insert(
             t.id.clone(),
             TrackCurationHint {

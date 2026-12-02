@@ -451,3 +451,199 @@ fn vdj_parser_rejects_fake_injected_scan_and_cues_and_uses_beatgrid_bpm() {
     assert_eq!(salsa.key.as_deref(), Some("9B"));
     assert_eq!(salsa.cues.len(), 1);
 }
+
+#[tokio::test]
+async fn test_agent_genre_query_and_curation_self_heal_poisoned_salsa_tag() {
+    use crate::libs::fast_library_scan::curate_tracks_with_dj_rules;
+    use sqlx::{Connection, SqliteConnection};
+
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("src/migrations")
+        .run_direct(&mut conn)
+        .await
+        .unwrap();
+
+    // s1: Salsa in Salsa folder with NULL inferred_genre_family (not yet scanned)
+    sqlx::query(
+        "INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,inferred_genre_family)
+         VALUES ('s1','Music/05_Salsa_y_Bachata/Salsa_General/Amores.mp3','Amores Como El Nuestro','Salsa','Jerry Rivera','[\"Jerry Rivera\"]','[]',240,94.0,'8A','[]',1,NULL)",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // s2: Salsa Brava sibling
+    sqlx::query(
+        "INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,inferred_genre_family)
+         VALUES ('s2','Music/Salsa/Lloraras.mp3','Lloraras','Salsa','Oscar D Leon','[\"Oscar D Leon\"]','[]',230,94.0,'8A','[]',1,'SalsaBravaChoque')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    // r1: Reggaeton POISONED with stale inferred_genre_family='SalsaBaulRomantica' from old acoustic prior!
+    sqlx::query(
+        "INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,inferred_genre_family)
+         VALUES ('r1','Videos/03_Reggaeton_y_Urbano/Callaita.mp4','Callaita','Reggaeton','Bad Bunny','[\"Bad Bunny\"]','[]',250,95.0,'8A','[]',2,'SalsaBaulRomantica')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let filter = AgentTrackFilter {
+        genre_family: Some("SalsaBaulRomantica".to_string()),
+        bpm_min: Some(88.0),
+        bpm_max: Some(98.0),
+        limit: 50,
+        ..Default::default()
+    };
+    let rows = query_agent_tracks_filtered(&mut conn, &filter)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = rows.iter().map(|t| t.id.as_str()).collect();
+    assert!(
+        ids.contains(&"s1"),
+        "query_agent_tracks_filtered must find Salsa track with NULL inferred_genre_family: {ids:?}"
+    );
+    assert!(
+        !ids.contains(&"r1"),
+        "query_agent_tracks_filtered must self-heal and exclude poisoned Bad Bunny Reggaeton: {ids:?}"
+    );
+
+    // Also test curate_tracks_with_dj_rules directly when poisoned r1 is passed in explicitly
+    let all_rows = query_agent_tracks_filtered(
+        &mut conn,
+        &AgentTrackFilter {
+            limit: 50,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let sel = curate_tracks_with_dj_rules(
+        &mut conn,
+        "Set Salsa 94 BPM",
+        all_rows,
+        false,
+        Some("SalsaBaulRomantica"),
+        None,
+        Some(10),
+    )
+    .await;
+    let curated_ids: Vec<&str> = sel.tracks.iter().map(|t| t.id.as_str()).collect();
+    assert!(
+        curated_ids.contains(&"s1") && !curated_ids.contains(&"r1"),
+        "curate_tracks_with_dj_rules must self-heal poisoned r1 and exclude it: {curated_ids:?}"
+    );
+    assert!(sel.isolated_out_of_genre.iter().any(|id| id == "r1"));
+}
+
+#[tokio::test]
+async fn test_sonic_twins_isolates_salsa_from_reggaeton_at_same_bpm() {
+    use crate::plugins::hera_dj::scanner_v3::compute_sonic_twins;
+    use sqlx::{Connection, SqliteConnection};
+
+    let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("src/migrations")
+        .run_direct(&mut conn)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,inferred_genre_family)
+         VALUES ('s1','Music/Salsa/Amores.mp3','Amores Como El Nuestro','Salsa','Jerry Rivera','[\"Jerry Rivera\"]','[]',240,94.0,'8A','[]',2,'SalsaBaulRomantica')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,inferred_genre_family)
+         VALUES ('s2','Music/Salsa/Lluvia.mp3','Lluvia','Salsa','Eddie Santiago','[\"Eddie Santiago\"]','[]',240,94.0,'8A','[]',2,'SalsaBaulRomantica')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,inferred_genre_family)
+         VALUES ('r1','Music/Reggaeton/Dile.mp4','Dile','Reggaeton','Don Omar','[\"Don Omar\"]','[]',210,94.0,'8A','[]',2,'ReggaetonOldSchool')",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let twins = compute_sonic_twins(&mut conn, "s1", 10).await.unwrap();
+    let twin_ids: Vec<&str> = twins.iter().map(|t| t.track_id.as_str()).collect();
+    assert!(
+        twin_ids.contains(&"s2"),
+        "expected Salsa twin s2 in {twin_ids:?}"
+    );
+    assert!(
+        !twin_ids.contains(&"r1"),
+        "94 BPM Reggaeton must NEVER appear as a Sonic Twin for 94 BPM Salsa: {twin_ids:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_sonic_twins_two_stage_64d_pruning() {
+    use crate::plugins::hera_dj::scanner_v3::compute_sonic_twins;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+    use hera_node_rs::scanner::omkf_capsule::{camelot_code_mask_bit, camelot_to_code};
+    use sqlx::{Connection, SqliteConnection};
+
+    let mut c = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+    sqlx::migrate!("src/migrations")
+        .run_direct(&mut c)
+        .await
+        .unwrap();
+    let e1 = B64.encode([90_i8 as u8; 64]);
+    let cent = B64.encode([90_i8 as u8; 24]);
+    let mk = camelot_code_mask_bit(camelot_to_code("8A")) as i64;
+    sqlx::query("INSERT INTO folder_crates (crate_id,folder_path,display_name,tree_seal_64,dir_mtime_ns,bpm_min,bpm_max,camelot_mask,centroid_64d_b64,updated_at_unix_ms) VALUES ('c1','/m','M','0',0,120.0,132.0,?1,?2,0)")
+        .bind(mk).bind(&cent).execute(&mut c).await.unwrap();
+    sqlx::query("INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,crate_id,embedding_64d_b64) VALUES ('t1','/m/1.wav','One','EP','DJ','[]','[]',200,126.0,'8A','[]',2,'c1',?1)")
+        .bind(&e1).execute(&mut c).await.unwrap();
+    sqlx::query("INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,crate_id,embedding_64d_b64) VALUES ('t2','/m/2.wav','Two','EP','DJ2','[]','[]',200,127.0,'8A','[]',2,'c1',?1)")
+        .bind(&e1).execute(&mut c).await.unwrap();
+    let twins = compute_sonic_twins(&mut c, "t1", 5).await.unwrap();
+    assert_eq!(twins.len(), 1);
+    assert!(twins[0].track_id == "t2" && twins[0].similarity_pct > 95.0);
+}
+
+#[test]
+fn test_harmonic_candidates_isolate_salsa_from_reggaeton_and_unknown() {
+    use crate::libs::omkf_fs_catalog::OmkfFsCatalog;
+
+    let root = std::env::temp_dir().join(format!("hera_harm_gen_{}", Uuid::new_v4()));
+    let salsa_dir = root.join("05_Salsa_y_Bachata").join("Salsa_Romantica");
+    let reg_dir = root
+        .join("03_Reggaeton_y_Urbano")
+        .join("Reggaeton_Old_School");
+    let unk_dir = root.join("Descargas_Variadas");
+    for d in [&salsa_dir, &reg_dir, &unk_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    for p in [
+        salsa_dir.join("Jerry Rivera - Amores Como El Nuestro [94 BPM - 8A].wav"),
+        salsa_dir.join("Eddie Santiago - Lluvia [94 BPM - 8A].wav"),
+        reg_dir.join("Don Omar - Dile [94 BPM - 8A].wav"),
+        unk_dir.join("Artista Desconocido - Sin Tag [94 BPM - 8A].wav"),
+    ] {
+        std::fs::write(&p, b"pcm-bytes").unwrap();
+    }
+
+    let catalog = OmkfFsCatalog::new();
+    let roots = vec![root.clone()];
+    let salsa_hits = catalog
+        .read_folder("__harmonic__:94:8A:SalsaBaulRomantica", &roots)
+        .0
+        .unwrap()
+        .tracks;
+    assert!(salsa_hits.iter().any(|t| t.title.contains("Amores")));
+    assert!(salsa_hits.iter().any(|t| t.title.contains("Lluvia")));
+    assert!(
+        !salsa_hits.iter().any(|t| t.title.contains("Dile")),
+        "Reggaeton 94 BPM must NEVER appear in Salsa __harmonic__ candidates: {salsa_hits:?}"
+    );
+    assert!(
+        !salsa_hits.iter().any(|t| t.title.contains("Sin Tag")),
+        "Unknown 94 BPM track must NEVER appear in strict Salsa __harmonic__ candidates: {salsa_hits:?}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

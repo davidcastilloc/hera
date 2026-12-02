@@ -157,7 +157,17 @@ export function useMiniOverlayController() {
   useEffect(() => {
     if (!isTauri()) return;
     let cancelled = false;
-    void queryHarmonicCandidates(currentTrackInfo.bpm, currentTrackInfo.camelot)
+    const genreSourceHint =
+      currentTrackInfo.id &&
+      currentTrackInfo.id !== 'vdj-live' &&
+      currentTrackInfo.id !== 'default-opus'
+        ? currentTrackInfo.id
+        : undefined;
+    void queryHarmonicCandidates(
+      currentTrackInfo.bpm,
+      currentTrackInfo.camelot,
+      genreSourceHint,
+    )
       .then((cands) =>
         cands.length > 0 ? cands : searchAllFoldersDeduplicated(''),
       )
@@ -170,19 +180,11 @@ export function useMiniOverlayController() {
     return () => {
       cancelled = true;
     };
-  }, [currentTrackInfo.bpm, currentTrackInfo.camelot]);
+  }, [currentTrackInfo.bpm, currentTrackInfo.camelot, currentTrackInfo.id]);
 
   const candidateTracks = useMemo(() => {
-    if (harmonicPool.length === 0) return tracks;
-    const seen = new Set(tracks.map((t) => t.id));
-    const merged = [...tracks];
-    for (const item of harmonicPool) {
-      if (!seen.has(item.id)) {
-        seen.add(item.id);
-        merged.push(item);
-      }
-    }
-    return merged;
+    if (harmonicPool.length > 0) return harmonicPool;
+    return tracks;
   }, [harmonicPool, tracks]);
 
   const suggestions = useMemo(

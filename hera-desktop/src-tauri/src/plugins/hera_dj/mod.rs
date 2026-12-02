@@ -18,6 +18,7 @@ pub mod workability_discovery;
 
 use hera_node_rs::audio_engine::create_default_audio_backend;
 use hera_node_rs::cloudflare_edge::{CloudflareEdgeCapabilities, get_cloudflare_edge_capabilities};
+use hera_node_rs::curation_rules::DjCurationRuleSet;
 use hera_node_rs::dj_brain::{
     AiBackendOption, AiConnectivityOnboardingReport, CloudflareFreeAiTurnRequest,
     CloudflareFreeAiTurnResponse, DjStyleDnaProfile, DjStyleDnaRequest, auto_detect_local_backend,
@@ -33,7 +34,7 @@ use hera_node_rs::p2p::{
     spawn_desktop_udp_p2p_daemon,
 };
 use hera_node_rs::router::BuildCrateRequest;
-use hera_node_rs::synergy::{OptimizedCrateResult, SetSpineConfig, optimize_crate_with_spine};
+use hera_node_rs::synergy::{OptimizedCrateResult, SetSpineConfig, optimize_crate_with_dj_rules};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tauri::plugin::{Builder, TauriPlugin};
@@ -122,13 +123,20 @@ pub async fn build_dj_set_spine(
             anchors: request.anchors,
             custom_energy_curve: request.custom_energy_curve,
         };
-        Ok(optimize_crate_with_spine(
+        let rules = DjCurationRuleSet {
+            crossover_mode: true,
+            max_track_duration_seconds: f32::MAX,
+            ..Default::default()
+        };
+        Ok(optimize_crate_with_dj_rules(
             &request.brief,
             &request.energy_arc,
             request.candidates,
             request.max_tracks,
             &spine,
-        ))
+            &rules,
+        )
+        .base_result)
     })
     .await
     .map_err(|e| format!("Fallo en tarea build_dj_set_spine: {e}"))?

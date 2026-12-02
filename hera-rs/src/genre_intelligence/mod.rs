@@ -2,14 +2,15 @@
 
 pub mod acoustic_classifier;
 pub mod era_detector;
+pub mod lexicon;
 pub mod taxonomy;
 
 pub use acoustic_classifier::{classify_by_acoustic_prior, AcousticRhythmSignature};
 pub use era_detector::{compute_genre_era_compatibility, era_decade_label, extract_era_year};
-pub use taxonomy::{
-    classify_by_curated_lexicon, classify_by_tags_or_folder, normalize_ascii_lower,
-    BoothGenreFamily,
+pub use lexicon::{
+    classify_by_curated_lexicon, classify_by_tags_or_folder, classify_explicit_remix_or_edit,
 };
+pub use taxonomy::{normalize_ascii_lower, BoothGenreFamily};
 
 use serde::{Deserialize, Serialize};
 
@@ -63,11 +64,15 @@ pub fn classify_track_genre_and_era(
     year_hint: Option<u16>,
     acoustic: Option<&AcousticRhythmSignature>,
 ) -> GenreEraProfile {
-    let artist_norm = normalize_ascii_lower(artist);
     let title_norm = normalize_ascii_lower(title);
     let is_trans = acoustic.is_some_and(|a| a.is_transition_candidate);
 
-    if let Some((fam, lex_year, conf)) = classify_by_curated_lexicon(&artist_norm, &title_norm) {
+    if let Some((fam, conf)) = classify_explicit_remix_or_edit(&title_norm) {
+        let era = extract_era_year(title, folder, year_hint, fam, None);
+        return GenreEraProfile::from_family(fam, conf, era, is_trans, "remix_override");
+    }
+
+    if let Some((fam, lex_year, conf)) = classify_by_curated_lexicon(artist, &title_norm) {
         let era = extract_era_year(title, folder, year_hint, fam, Some(lex_year));
         return GenreEraProfile::from_family(fam, conf, era, is_trans, "curated_lexicon");
     }

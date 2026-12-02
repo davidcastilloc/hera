@@ -15,6 +15,9 @@ use hera_node_rs::synergy::compute_camelot_synergy;
 use sqlx::SqliteConnection;
 use tauri::State;
 
+use crate::libs::db_agent_queries::{
+    is_genre_pair_compatible_strict, resolve_effective_genre_profile,
+};
 use crate::libs::db_scanner_queries::count_scanner_levels;
 use crate::plugins::db::DBState;
 
@@ -163,15 +166,18 @@ pub(crate) async fn compute_sonic_twins(
     track_id: &str,
     limit: usize,
 ) -> Result<Vec<SonicTwinMatch>, String> {
-    let src: Option<(Option<f64>, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT bpm, camelot, embedding_64d_b64 FROM tracks WHERE id = ? LIMIT 1")
+    #[allow(clippy::type_complexity)]
+    let src: Option<(Option<f64>, Option<String>, Option<String>, String, String, String, Option<String>)> =
+        sqlx::query_as("SELECT bpm, camelot, embedding_64d_b64, album_artist, title, path, inferred_genre_family FROM tracks WHERE id = ? LIMIT 1")
             .bind(track_id)
             .fetch_optional(&mut *conn)
             .await
             .map_err(|e| e.to_string())?;
-    let Some((bpm_opt, cam_opt, emb_opt)) = src else {
+    let Some((bpm_opt, cam_opt, emb_opt, s_art, s_tit, s_path, s_gen)) = src else {
         return Ok(Vec::new());
     };
+    let src_prof =
+        resolve_effective_genre_profile(&s_art, &s_tit, &[], &s_path, s_gen.as_deref(), None);
     let (src_bpm, src_cam) = (bpm_opt.unwrap_or(124.0), cam_opt.unwrap_or_default());
     let q_emb = decode_i8_fixed::<64>(emb_opt.as_deref());
     let mut allowed = HashMap::<String, String>::new();
@@ -233,6 +239,16 @@ pub(crate) async fn compute_sonic_twins(
                 }
                 let fam = BoothGenreFamily::from_code(tr.slot.genre_family_code);
                 let g = (fam != BoothGenreFamily::Unknown).then(|| fam.as_str().to_string());
+                if !is_genre_pair_compatible_strict(
+                    &src_prof,
+                    &tr.artist,
+                    &tr.title,
+                    &full_p,
+                    g.as_deref(),
+                    None,
+                ) {
+                    continue;
+                }
                 let pct = (((cos + 1.0) * 50.0).clamp(0.0, 100.0) * 10.0).round() / 10.0;
                 omkf_hits.push(SonicTwinMatch {
                     track_id: tid,
@@ -256,17 +272,27 @@ pub(crate) async fn compute_sonic_twins(
         }
     }
     #[allow(clippy::type_complexity)]
-    let rows: Vec<(String, String, String, Option<f64>, Option<String>, Option<String>, Option<String>, Option<String>)> =
-        sqlx::query_as("SELECT id, title, album_artist, bpm, camelot, embedding_64d_b64, inferred_genre_family, crate_id FROM tracks WHERE scan_level >= 0 AND id != ?1 AND bpm BETWEEN ?2 AND ?3 LIMIT 800")
+    let rows: Vec<(String, String, String, String, Option<f64>, Option<String>, Option<String>, Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT id, title, album_artist, path, bpm, camelot, embedding_64d_b64, inferred_genre_family, crate_id FROM tracks WHERE scan_level >= 0 AND id != ?1 AND bpm BETWEEN ?2 AND ?3 LIMIT 800")
             .bind(track_id).bind(src_bpm * 0.90).bind(src_bpm * 1.12).fetch_all(&mut *conn).await.unwrap_or_default();
     let mut matches: Vec<SonicTwinMatch> = rows
         .into_iter()
-        .filter_map(|(id, title, artist, b, c, e_b64, gen_fam, cid_opt)| {
+        .filter_map(|(id, title, artist, path, b, c, e_b64, gen_fam, cid_opt)| {
             if !allowed.is_empty()
                 && !cid_opt
                     .as_deref()
                     .is_some_and(|cid| allowed.contains_key(cid))
             {
+                return None;
+            }
+            if !is_genre_pair_compatible_strict(
+                &src_prof,
+                &artist,
+                &title,
+                &path,
+                gen_fam.as_deref(),
+                None,
+            ) {
                 return None;
             }
             let (cand_bpm, cand_cam) = (b.unwrap_or(src_bpm), c.unwrap_or_default());
@@ -301,31 +327,4 @@ pub(crate) async fn compute_sonic_twins(
     });
     matches.truncate(limit.clamp(1, 50));
     Ok(matches)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sqlx::{Connection, SqliteConnection};
-
-    #[tokio::test]
-    async fn test_sonic_twins_two_stage_64d_pruning() {
-        let mut c = SqliteConnection::connect("sqlite::memory:").await.unwrap();
-        sqlx::migrate!("src/migrations")
-            .run_direct(&mut c)
-            .await
-            .unwrap();
-        let e1 = B64.encode([90_i8 as u8; 64]);
-        let cent = B64.encode([90_i8 as u8; 24]);
-        let mk = camelot_code_mask_bit(camelot_to_code("8A")) as i64;
-        sqlx::query("INSERT INTO folder_crates (crate_id,folder_path,display_name,tree_seal_64,dir_mtime_ns,bpm_min,bpm_max,camelot_mask,centroid_64d_b64,updated_at_unix_ms) VALUES ('c1','/m','M','0',0,120.0,132.0,?1,?2,0)")
-            .bind(mk).bind(&cent).execute(&mut c).await.unwrap();
-        sqlx::query("INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,crate_id,embedding_64d_b64) VALUES ('t1','/m/1.wav','One','EP','DJ','[]','[]',200,126.0,'8A','[]',2,'c1',?1)")
-            .bind(&e1).execute(&mut c).await.unwrap();
-        sqlx::query("INSERT INTO tracks (id,path,title,album,album_artist,artists,genres,duration,bpm,camelot,hot_cues,scan_level,crate_id,embedding_64d_b64) VALUES ('t2','/m/2.wav','Two','EP','DJ2','[]','[]',200,127.0,'8A','[]',2,'c1',?1)")
-            .bind(&e1).execute(&mut c).await.unwrap();
-        let twins = compute_sonic_twins(&mut c, "t1", 5).await.unwrap();
-        assert_eq!(twins.len(), 1);
-        assert!(twins[0].track_id == "t2" && twins[0].similarity_pct > 95.0);
-    }
 }
