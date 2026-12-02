@@ -11,7 +11,11 @@ import type {
   Track,
 } from '../generated/typings';
 import { useMiniModeStore } from '../lib/mini-mode-store';
-import type { HydratedFolderCrate } from '../lib/omkf-bridge';
+import type {
+  FolderCrateSummary,
+  HydratedFolderCrate,
+} from '../lib/omkf-bridge';
+import { recomputeFolderSummaryFromTracks } from '../lib/omkf-tree-utils';
 import player from '../lib/player';
 import { configQuery } from '../lib/queries';
 import queryClient from '../lib/query-client';
@@ -136,14 +140,17 @@ export function applyRowPatchesToTracks(
 }
 
 /**
- * Returns true only if pointer is inside the table AND the sort column is BPM or Camelot.
+ * Returns true if the table is sorted by BPM or Camelot AND either the pointer is inside
+ * the table or audio playback is active (so rows never jump mid-mix while patches are preserved).
  */
 export function shouldFreezeSortPatches(
   isPointerInsideTable: boolean,
   sortBy?: SortBy,
+  isPlaying = false,
 ): boolean {
   return Boolean(
-    isPointerInsideTable && (sortBy === 'Bpm' || sortBy === 'Camelot'),
+    (isPointerInsideTable || isPlaying) &&
+    (sortBy === 'Bpm' || sortBy === 'Camelot'),
   );
 }
 
@@ -155,14 +162,75 @@ export function applyPatchesToCaches(patches: ScannerRowPatch[]): void {
     useLibraryStore.setState({ tracks: patchedStore });
     markTracksRecentlyUpdated(patches.map((p) => p.track_id));
   }
+  const updatedSummaries = new Map<string, FolderCrateSummary>();
   queryClient.setQueriesData<HydratedFolderCrate | null>(
     { queryKey: ['omkf-folder-crate-detail'] },
     (old) => {
       if (!old) return old;
       const nextTracks = applyRowPatchesToTracks(old.tracks, patches);
-      return nextTracks === old.tracks ? old : { ...old, tracks: nextTracks };
+      if (nextTracks === old.tracks) return old;
+      const nextSummary = recomputeFolderSummaryFromTracks(
+        old.detail.summary,
+        nextTracks,
+      );
+      updatedSummaries.set(nextSummary.crate_id, nextSummary);
+      return {
+        ...old,
+        tracks: nextTracks,
+        detail: {
+          ...old.detail,
+          summary: nextSummary,
+        },
+      };
     },
   );
+  if (updatedSummaries.size > 0) {
+    queryClient.setQueryData<FolderCrateSummary[]>(
+      ['omkf-folder-crates'],
+      (oldCrates) => {
+        if (!Array.isArray(oldCrates) || oldCrates.length === 0) {
+          return oldCrates;
+        }
+        let anyChanged = false;
+        const nextCrates = oldCrates.map((crate) => {
+          const updated = updatedSummaries.get(crate.crate_id);
+          if (!updated) return crate;
+          anyChanged = true;
+          return {
+            ...crate,
+            full_count: updated.full_count,
+            bpm_min: updated.bpm_min,
+            bpm_max: updated.bpm_max,
+            dominant_camelot: updated.dominant_camelot,
+          };
+        });
+        return anyChanged ? nextCrates : oldCrates;
+      },
+    );
+  }
+}
+
+export function handleIncomingScannerRowPatches(
+  payload: ScannerRowPatch[],
+  opts: {
+    isPointerInsideTable: boolean;
+    isPlaying: boolean;
+    sortBy?: SortBy;
+  },
+): 'applied' | 'frozen' | 'ignored' {
+  if (!Array.isArray(payload) || payload.length === 0) return 'ignored';
+  if (
+    shouldFreezeSortPatches(
+      opts.isPointerInsideTable,
+      opts.sortBy,
+      opts.isPlaying,
+    )
+  ) {
+    useScannerStore.getState().queueFrozenPatches(payload);
+    return 'frozen';
+  }
+  applyPatchesToCaches(payload);
+  return 'applied';
 }
 
 export function flushFrozenPatches(): void {
@@ -247,25 +315,38 @@ function LibraryEvents() {
     const p5 = listen<ScannerRowPatch[]>(
       'hera:scanner-rows-updated',
       ({ payload }) => {
-        if (!Array.isArray(payload) || payload.length === 0) return;
-        if (!player.isPaused()) return;
-
         const config = queryClient.getQueryData<Config>(configQuery.queryKey);
-        const isPointerInside = useScannerStore.getState().isPointerInsideTable;
-
-        if (shouldFreezeSortPatches(isPointerInside, config?.library_sort_by)) {
-          useScannerStore.getState().queueFrozenPatches(payload);
-        } else {
-          applyPatchesToCaches(payload);
-        }
+        handleIncomingScannerRowPatches(payload, {
+          isPointerInsideTable: useScannerStore.getState().isPointerInsideTable,
+          isPlaying: !player.isPaused(),
+          sortBy: config?.library_sort_by,
+        });
       },
     );
 
     const unsubscribeScanner = useScannerStore.subscribe((state, prevState) => {
-      if (prevState.isPointerInsideTable && !state.isPointerInsideTable) {
+      if (
+        prevState.isPointerInsideTable &&
+        !state.isPointerInsideTable &&
+        player.isPaused()
+      ) {
         flushFrozenPatches();
       }
     });
+
+    let wasPlaying = !player.isPaused();
+    const handlePlayerStateChange = () => {
+      const nowPlaying = !player.isPaused();
+      if (
+        wasPlaying &&
+        !nowPlaying &&
+        !useScannerStore.getState().isPointerInsideTable
+      ) {
+        flushFrozenPatches();
+      }
+      wasPlaying = nowPlaying;
+    };
+    player.on('stateChange', handlePlayerStateChange);
 
     const p6 = listen('hera:tray-toggle-mini', () => {
       void useMiniModeStore.getState().toggleMiniMode();
@@ -284,6 +365,7 @@ function LibraryEvents() {
       void p6.then((unlisten) => unlisten());
       void p7.then((unlisten) => unlisten());
       unsubscribeScanner();
+      player.off('stateChange', handlePlayerStateChange);
     };
   }, []);
 

@@ -1,6 +1,5 @@
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager, Runtime};
@@ -8,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use hera_node_rs::bpm_engine::v2_core::audio_ingest::ProcessLimiter;
 use hera_node_rs::scanner::scheduler::{ScanPriority, ScanScheduler};
 
+use super::scanner_cache::{DeferredOmkfBatcher, TrackCache, enqueue_cached, global_track_cache};
 pub use super::scanner_governor_os::enqueue_fs_discovered_tracks;
 use super::scanner_governor_os::{
     ProcessedTrackOutcome, detect_on_battery_power, drain_fs_discovered_tracks,
@@ -24,40 +24,18 @@ use crate::libs::omkf_sync::{
     boot_verify_folder_crates, flush_dirty_omkf_capsules, has_dirty_folders,
 };
 use crate::libs::scanner_telemetry::{
-    FsScanSessionTracker, TelemetryRateState, clear_fs_discovered_queue,
+    FsScanSessionTracker, TelemetryRateState, clear_fs_discovered_queue, drain_fs_promoted_tracks,
     emit_combined_scanner_telemetry,
 };
 use crate::plugins::db::DBState;
 
 static DAEMON_STARTED: AtomicBool = AtomicBool::new(false);
-type TrackCache = Arc<Mutex<HashMap<String, (String, i64, u32)>>>;
 
 struct InFlightGuard<'a>(&'a ScanScheduler, String);
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         self.0.complete(&self.1);
     }
-}
-
-fn enqueue_cached(
-    cache: &TrackCache,
-    sched: &ScanScheduler,
-    rows: Vec<(String, String, i64)>,
-    prio: ScanPriority,
-) {
-    if rows.is_empty() {
-        return;
-    }
-    let mut ids = Vec::with_capacity(rows.len());
-    let mut g = cache.lock().unwrap();
-    for (id, p, l) in rows {
-        g.entry(id.clone())
-            .and_modify(|e| (e.0, e.1) = (p.clone(), e.1.max(l)))
-            .or_insert((p, l, 0));
-        ids.push(id);
-    }
-    drop(g);
-    sched.enqueue_batch(ids, prio);
 }
 
 pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
@@ -81,7 +59,7 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
             .unwrap_or(4);
         let (tx, rx) = mpsc::channel::<ProcessedTrackOutcome>();
         let (missing_tx, missing_rx) = mpsc::channel::<(String, ScanPriority)>();
-        let cache: TrackCache = Arc::new(Mutex::new(HashMap::new()));
+        let cache: TrackCache = Arc::clone(global_track_cache());
         let limiter = Arc::new(ProcessLimiter::new(2));
         let sched = super::scanner_v3::global_scheduler().clone();
         let mut session_tracker = FsScanSessionTracker::default();
@@ -124,9 +102,7 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
                             continue;
                         };
                         let _in_flight = InFlightGuard(&sw, tid.clone());
-                        if super::workability::is_scan_cancelled()
-                            && prio >= ScanPriority::P2FastBackground
-                        {
+                        if super::workability::is_scan_cancelled() {
                             continue;
                         }
                         let Some((path, lvl, dur)) = cw.lock().unwrap().get(&tid).cloned() else {
@@ -144,11 +120,12 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
                 .expect("Failed to spawn scanner worker");
         }
 
-        let mut interval = tokio::time::interval(Duration::from_millis(200));
-        let mut last_omkf_emit = Instant::now() - Duration::from_secs(2);
-        let mut rate_state = TelemetryRateState::default();
-        let mut tick_count = 0_u64;
-        let mut pending_omkf_crates: HashSet<String> = HashSet::new();
+        let (mut interval, mut rate_state, mut tick_count) = (
+            tokio::time::interval(Duration::from_millis(200)),
+            TelemetryRateState::default(),
+            0_u64,
+        );
+        let mut omkf_batcher = DeferredOmkfBatcher::new(Duration::from_millis(1800), 32);
 
         loop {
             interval.tick().await;
@@ -167,9 +144,10 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
             let cancelled = super::workability::is_scan_cancelled();
             if cancelled {
                 if sched.pending_count() > 0 {
-                    let _ = sched.cancel_and_drain_background();
+                    let _ = sched.cancel_and_drain_all();
                 }
                 clear_fs_discovered_queue();
+                while missing_rx.try_recv().is_ok() {}
                 session_tracker.clear_pending_on_cancel();
             }
             if deck_playing {
@@ -177,6 +155,9 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
             }
 
             if !cancelled {
+                for (id, lvl) in drain_fs_promoted_tracks() {
+                    session_tracker.record_fs_discovered(&id, lvl);
+                }
                 let fs_items = drain_fs_discovered_tracks();
                 if !fs_items.is_empty() {
                     let g = cache.lock().unwrap();
@@ -258,10 +239,7 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
                 }
                 drop(g);
                 if !fs_capsule_batch.is_empty() {
-                    pending_omkf_crates.extend(upsert_scanner_outcomes_to_omkf(
-                        global_omkf_catalog(),
-                        &fs_capsule_batch,
-                    ));
+                    omkf_batcher.push_batch(fs_capsule_batch);
                 }
                 if !promote_full_ids.is_empty() {
                     sched.enqueue_batch(promote_full_ids, ScanPriority::P3FullElastic);
@@ -269,15 +247,18 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
                 let _ = app_handle.emit("hera:scanner-rows-updated", &patches_to_emit);
             }
 
-            if !pending_omkf_crates.is_empty()
-                && last_omkf_emit.elapsed() >= Duration::from_millis(2000)
-            {
-                let crate_ids: Vec<String> = pending_omkf_crates.drain().collect();
-                let _ = app_handle.emit(
-                    "hera:omkf-folder-updated",
-                    serde_json::json!({ "crate_ids": crate_ids }),
-                );
-                last_omkf_emit = Instant::now();
+            let now = Instant::now();
+            let force_flush =
+                cancelled || (sched.pending_count() == 0 && sched.active_count() == 0);
+            if omkf_batcher.should_flush(now, force_flush) {
+                let items = omkf_batcher.take_batch(now);
+                let cids = upsert_scanner_outcomes_to_omkf(global_omkf_catalog(), &items);
+                if !cids.is_empty() {
+                    let _ = app_handle.emit(
+                        "hera:omkf-folder-updated",
+                        serde_json::json!({ "crate_ids": cids }),
+                    );
+                }
             }
 
             let Ok(mut rconn) = db_state.acquire_read_conn().await else {

@@ -65,6 +65,7 @@ export function formatFolderCrateSubtitle(crate: FolderCrateSummary): string {
 }
 
 export function mapOmkfDtoToTrack(dto: OmkfFsTrackDto): OmkfTrack {
+  const isAnalyzed = dto.scan_level >= 1;
   const hotCues: HotCuePin[] = (dto.hot_cues ?? []).map((c) => ({
     num: c.slot,
     name: c.label,
@@ -89,8 +90,9 @@ export function mapOmkfDtoToTrack(dto: OmkfFsTrackDto): OmkfTrack {
     disk_no: null,
     disk_of: null,
     is_compilation: false,
-    bpm: dto.bpm ?? undefined,
-    camelot: dto.camelot ?? undefined,
+    bpm: isAnalyzed ? (dto.bpm ?? undefined) : undefined,
+    camelot: isAnalyzed ? (dto.camelot ?? undefined) : undefined,
+    legacy_bpm: !isAnalyzed && dto.bpm != null ? dto.bpm : undefined,
     energy: dto.energy ?? undefined,
     hot_cues: hotCues,
     scan_level: dto.scan_level,
@@ -105,6 +107,49 @@ export function mapOmkfDtoToTrack(dto: OmkfFsTrackDto): OmkfTrack {
     is_mix_over_10m: dto.duration_sec > 600,
     crate_id: dto.crate_id,
     copy_count: dto.copy_count,
+  };
+}
+
+export function recomputeFolderSummaryFromTracks(
+  summary: FolderCrateSummary,
+  tracks: Track[],
+): FolderCrateSummary {
+  let fullCount = 0;
+  let bpmMin = Number.POSITIVE_INFINITY;
+  let bpmMax = 0;
+  let dominantCamelot: string | null = null;
+  let bestCamCount = 0;
+  const camCounts = new Map<string, number>();
+
+  for (const t of tracks) {
+    const meta = t as TrackWithScanMeta;
+    const scanLevel = meta.scan_level ?? 0;
+    if (scanLevel >= 2 || (t.hot_cues != null && t.hot_cues.length >= 4)) {
+      fullCount += 1;
+    }
+    if (scanLevel >= 1) {
+      if (t.bpm != null && t.bpm > 0) {
+        if (t.bpm < bpmMin) bpmMin = t.bpm;
+        if (t.bpm > bpmMax) bpmMax = t.bpm;
+      }
+      const k = t.camelot?.trim();
+      if (k) {
+        const cnt = (camCounts.get(k) ?? 0) + 1;
+        camCounts.set(k, cnt);
+        if (cnt > bestCamCount) {
+          bestCamCount = cnt;
+          dominantCamelot = k;
+        }
+      }
+    }
+  }
+
+  return {
+    ...summary,
+    full_count: fullCount,
+    bpm_min: Number.isFinite(bpmMin) ? bpmMin : null,
+    bpm_max: bpmMax > 0 ? bpmMax : null,
+    dominant_camelot: dominantCamelot,
   };
 }
 

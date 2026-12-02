@@ -164,43 +164,48 @@ impl OmkfFsCatalog {
     }
 
     pub fn invalidate_folder_path(&self, dir: &Path) {
-        let key = norm_cmp_key(dir);
+        self.invalidate_folder_paths(&[dir.to_path_buf()]);
+    }
+
+    pub fn invalidate_folder_paths(&self, dirs: &[PathBuf]) {
         let Ok(mut g) = self.inner.write() else {
             return;
         };
-        let Some(cid) = g.crate_id_by_norm_path.get(&key).cloned() else {
-            g.stale = true;
-            return;
-        };
-        let Some(old) = g.folders_by_id.get(&cid).cloned() else {
-            g.stale = true;
-            return;
-        };
-        if !dir.is_dir() {
-            g.stale = true;
-            return;
-        };
-        for tid in &old.track_ids {
-            g.tracks_by_id.remove(tid);
+        let mut any = false;
+        for dir in dirs {
+            let cid_opt = g.crate_id_by_norm_path.get(&norm_cmp_key(dir)).cloned();
+            let Some(cid) = cid_opt.filter(|_| dir.is_dir()) else {
+                g.stale = true;
+                continue;
+            };
+            let Some(old) = g.folders_by_id.get(&cid).cloned() else {
+                g.stale = true;
+                continue;
+            };
+            for tid in &old.track_ids {
+                g.tracks_by_id.remove(tid);
+            }
+            let hyd = hydrate_directory(
+                &old.dir,
+                &cid,
+                old.summary.parent_crate_id,
+                old.summary.rel_path,
+                old.summary.depth,
+                old.child_ids.len(),
+            );
+            let mut tids = Vec::with_capacity(hyd.records.len());
+            for r in hyd.records {
+                tids.push(r.dto.id.clone());
+                g.tracks_by_id.insert(r.dto.id.clone(), r);
+            }
+            if let Some(n) = g.folders_by_id.get_mut(&cid) {
+                (n.summary, n.track_ids) = (hyd.summary, tids);
+            }
+            any = true;
         }
-        let hyd = hydrate_directory(
-            &old.dir,
-            &cid,
-            old.summary.parent_crate_id.clone(),
-            old.summary.rel_path.clone(),
-            old.summary.depth,
-            old.child_ids.len(),
-        );
-        let mut new_tids = Vec::with_capacity(hyd.records.len());
-        for r in hyd.records {
-            new_tids.push(r.dto.id.clone());
-            g.tracks_by_id.insert(r.dto.id.clone(), r);
+        if any {
+            assign_global_copy_counts(&mut g.tracks_by_id);
         }
-        if let Some(node) = g.folders_by_id.get_mut(&cid) {
-            node.summary = hyd.summary;
-            node.track_ids = new_tids;
-        }
-        assign_global_copy_counts(&mut g.tracks_by_id);
     }
 
     pub fn list_folders(&self, roots: &[PathBuf]) -> Vec<FolderCrateSummary> {
@@ -300,12 +305,30 @@ impl OmkfFsCatalog {
 
     pub fn lookup_path_and_level(&self, track_id: &str) -> Option<(String, i64, u32)> {
         let g = self.inner.read().ok()?;
-        let rec = g.tracks_by_id.get(track_id)?;
-        Some((
-            rec.dto.path.clone(),
-            i64::from(rec.dto.scan_level),
-            rec.dto.duration_sec,
-        ))
+        let d = &g.tracks_by_id.get(track_id)?.dto;
+        Some((d.path.clone(), i64::from(d.scan_level), d.duration_sec))
+    }
+
+    pub fn pending_tracks_in_folder(&self, crate_id: &str) -> Vec<(String, String, i64, u32)> {
+        let Ok(g) = self.inner.read() else {
+            return Vec::new();
+        };
+        g.folders_by_id
+            .get(crate_id)
+            .into_iter()
+            .flat_map(|n| &n.track_ids)
+            .filter_map(|id| g.tracks_by_id.get(id))
+            .filter(|r| (0..2).contains(&r.dto.scan_level))
+            .map(|r| {
+                let d = &r.dto;
+                (
+                    d.id.clone(),
+                    d.path.clone(),
+                    i64::from(d.scan_level),
+                    d.duration_sec,
+                )
+            })
+            .collect()
     }
 
     pub(crate) fn folder_path_for_crate_id(

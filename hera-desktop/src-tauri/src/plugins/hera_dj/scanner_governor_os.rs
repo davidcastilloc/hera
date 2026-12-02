@@ -53,7 +53,8 @@ pub(super) fn make_scanner_row_patch_json(
     serde_json::json!({
         "track_id": u.track_id, "bpm": u.bpm, "camelot": u.camelot, "energy": u.energy,
         "duration": u.duration_sec, "hot_cues": hot_cues, "scan_level": u.scan_level,
-        "is_transition_candidate": u.is_transition_candidate, "is_fake_320kbps": u.is_fake_320kbps,
+        "is_transition_candidate": u.is_transition_candidate, "is_variable_bpm": u.is_transition_candidate,
+        "is_fake_320kbps": u.is_fake_320kbps,
         "replay_gain_db": u.replay_gain_db, "loudness_lufs": u.loudness_lufs,
         "waveform_peaks_b64": u.waveform_peaks_b64, "has_intro_vocals": u.has_intro_vocals,
         "has_outro_vocals": u.has_outro_vocals, "has_audio_skips": u.has_audio_skips,

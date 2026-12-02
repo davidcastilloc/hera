@@ -34,11 +34,27 @@ pub fn global_scheduler() -> &'static Arc<ScanScheduler> {
 
 #[tauri::command]
 pub fn scanner_boost_viewport(track_ids: Vec<String>) -> usize {
+    if super::workability::is_scan_cancelled() {
+        return 0;
+    }
     let sched = global_scheduler();
-    let mut boosted = 0_usize;
+    let catalog = crate::libs::omkf_fs_catalog::global_omkf_catalog();
+    let cache = super::scanner_cache::global_track_cache();
+    let mut to_seed = Vec::new();
+    let mut to_boost = Vec::with_capacity(track_ids.len());
     for id in track_ids {
+        if let Some((p, lvl, dur)) = catalog.lookup_path_and_level(&id) {
+            if lvl != 0 {
+                continue;
+            }
+            to_seed.push((id.clone(), p, lvl, dur));
+        }
+        to_boost.push(id);
+    }
+    super::scanner_cache::seed_cache_entries(cache, &to_seed);
+    let boosted = to_boost.len();
+    for id in to_boost {
         sched.enqueue_or_promote(id, ScanPriority::P1Viewport);
-        boosted += 1;
     }
     boosted
 }
@@ -73,37 +89,15 @@ pub async fn scanner_promote_crate_full(
     track_ids: Option<Vec<String>>,
 ) -> Result<usize, String> {
     super::workability::reset_scan_flag();
-    let mut ids = track_ids.unwrap_or_default();
-    let catalog = crate::libs::omkf_fs_catalog::global_omkf_catalog();
-    if ids.is_empty()
-        && let Some(cid) = crate_id.filter(|s| !s.is_empty())
-    {
-        let mut conn = db_state
-            .acquire_read_conn()
-            .await
-            .map_err(|e| e.to_string())?;
-        let q = "SELECT id FROM tracks WHERE crate_id = ?1 AND scan_level >= 0 AND scan_level < 2";
-        ids = sqlx::query_scalar(q)
-            .bind(&cid)
-            .fetch_all(&mut *conn)
-            .await
-            .unwrap_or_default();
-    }
-    let fs_items: Vec<(String, String)> = ids
-        .iter()
-        .filter_map(|id| {
-            catalog
-                .lookup_path_and_level(id)
-                .filter(|(_, lvl, _)| *lvl >= 0 && *lvl < 2)
-                .map(|(p, _, _)| (id.clone(), p))
-        })
-        .collect();
-    if !fs_items.is_empty() {
-        crate::libs::scanner_telemetry::enqueue_fs_discovered_tracks(fs_items);
-    }
-    let count = ids.len();
-    global_scheduler().enqueue_batch(ids, ScanPriority::P0Immediate);
-    Ok(count)
+    super::scanner_cache::resolve_and_promote_crate(
+        &db_state,
+        crate::libs::omkf_fs_catalog::global_omkf_catalog(),
+        super::scanner_cache::global_track_cache(),
+        global_scheduler(),
+        crate_id,
+        track_ids,
+    )
+    .await
 }
 
 #[allow(dead_code)]
@@ -117,7 +111,11 @@ pub async fn scanner_get_telemetry(
         .map_err(|e| e.to_string())?;
     let (total, fast_done, full_done) = count_scanner_levels(&mut conn).await.unwrap_or((0, 0, 0));
     let sched = global_scheduler();
-    let busy = (fast_done < total || full_done < total) && !super::workability::is_scan_cancelled();
+    let busy = (fast_done < total
+        || full_done < total
+        || sched.pending_count() > 0
+        || sched.active_count() > 0)
+        && !super::workability::is_scan_cancelled();
     Ok(serde_json::json!({
         "phase": if busy { "analyzing" } else { "idle" },
         "fastDone": fast_done, "fullDone": full_done, "total": total,
@@ -133,7 +131,7 @@ pub async fn scanner_get_telemetry(
 pub fn scanner_cancel_scan() -> bool {
     super::workability::cancel_scan_flag();
     crate::libs::scanner_telemetry::clear_fs_discovered_queue();
-    global_scheduler().clear_background_queues();
+    let _ = global_scheduler().cancel_and_drain_all();
     true
 }
 

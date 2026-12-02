@@ -178,7 +178,7 @@ pub fn upsert_scanner_outcomes_to_omkf(
             by_dir.entry(parent.to_path_buf()).or_default().push(item);
         }
     }
-    let mut touched = HashSet::new();
+    let (mut touched, mut rewritten_dirs) = (HashSet::new(), Vec::new());
     for (dir, items) in by_dir {
         let mut map = load_capsule_entry_map(&dir);
         for (path_s, upd, pins_opt) in items {
@@ -204,9 +204,12 @@ pub fn upsert_scanner_outcomes_to_omkf(
             apply_outcome_to_slot(p, &mut entry.slot, meta.as_ref(), upd, pins_opt.as_deref());
         }
         if rewrite_dir_capsule_with_map(&dir, map).is_ok() {
-            catalog.invalidate_folder_path(&dir);
             touched.insert(compute_folder_crate_id(&dir));
+            rewritten_dirs.push(dir);
         }
+    }
+    if !rewritten_dirs.is_empty() {
+        catalog.invalidate_folder_paths(&rewritten_dirs);
     }
     let mut out: Vec<String> = touched.into_iter().collect();
     out.sort();

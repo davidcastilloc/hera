@@ -52,24 +52,38 @@ pub fn analyze_bpm_consensus(
     sample_rate: u32,
     external_hint: Option<ExternalBpmHint>,
 ) -> BpmAnalysisReport {
+    analyze_bpm_consensus_with_grid(mono, sample_rate, 0.0, external_hint).0
+}
+
+/// Same 5-layer BPM consensus analyzer as `analyze_bpm_consensus`, also returning the phase-locked
+/// `first_beat_sec` (offset by `trim_offset_sec`) for Hot Cue beatgrid alignment.
+pub fn analyze_bpm_consensus_with_grid(
+    mono: &[f32],
+    sample_rate: u32,
+    trim_offset_sec: f64,
+    external_hint: Option<ExternalBpmHint>,
+) -> (BpmAnalysisReport, f64) {
     if mono.len() < 2048 {
         let fallback_bpm = external_hint.map(|h| h.bpm).unwrap_or(124.0);
-        return BpmAnalysisReport {
-            bpm: fallback_bpm,
-            entry_bpm: fallback_bpm,
-            exit_bpm: fallback_bpm,
-            bpm_min_detected: fallback_bpm,
-            bpm_max_detected: fallback_bpm,
-            tempo_drift_bpm: 0.0,
-            tempo_drift_pct: 0.0,
-            window_iqr_bpm: 0.0,
-            is_variable_bpm: false,
-            bpm_confidence: 0.3,
-            bpm_needs_review: true,
-            detected_rhythm_family: "ShortSample".to_string(),
-            tempo_stability_label: "Unknown".to_string(),
-            tempo_map_points: Vec::new(),
-        };
+        return (
+            BpmAnalysisReport {
+                bpm: fallback_bpm,
+                entry_bpm: fallback_bpm,
+                exit_bpm: fallback_bpm,
+                bpm_min_detected: fallback_bpm,
+                bpm_max_detected: fallback_bpm,
+                tempo_drift_bpm: 0.0,
+                tempo_drift_pct: 0.0,
+                window_iqr_bpm: 0.0,
+                is_variable_bpm: false,
+                bpm_confidence: 0.3,
+                bpm_needs_review: true,
+                detected_rhythm_family: "ShortSample".to_string(),
+                tempo_stability_label: "Unknown".to_string(),
+                tempo_map_points: Vec::new(),
+            },
+            trim_offset_sec,
+        );
     }
 
     // Layer 1: 4-Band Onset Decomposition
@@ -122,8 +136,12 @@ pub fn analyze_bpm_consensus(
 
     // Layer 4: Consensus Arbiter (Mixxx QM-DSP + Beatgrid Phase Lock + Latin Heuristics)
     let mut planner = rustfft::FftPlanner::<f32>::new();
-    let nov_v2 =
-        v2_core::multiband_onset::extract_multiband_novelty(mono, sample_rate, 0.0, &mut planner);
+    let nov_v2 = v2_core::multiband_onset::extract_multiband_novelty(
+        mono,
+        sample_rate,
+        trim_offset_sec,
+        &mut planner,
+    );
     let has_genre_hint = external_hint
         .as_ref()
         .and_then(|h| h.genre.as_deref())
@@ -218,20 +236,29 @@ pub fn analyze_bpm_consensus(
         })
         .collect();
 
-    BpmAnalysisReport {
-        bpm: final_bpm,
-        entry_bpm: scaled_entry,
-        exit_bpm: scaled_exit,
-        bpm_min_detected: scaled_min,
-        bpm_max_detected: scaled_max,
-        tempo_drift_bpm: scaled_drift,
-        tempo_drift_pct: scaled_drift_pct,
-        window_iqr_bpm: 0.5,
-        is_variable_bpm: is_variable,
-        bpm_confidence: v2_confidence,
-        bpm_needs_review: is_variable && v2_confidence < 0.85,
-        detected_rhythm_family: family_label,
-        tempo_stability_label: stability_label,
-        tempo_map_points: scaled_anchors,
-    }
+    let first_beat_sec = if (final_bpm - v2_bpm).abs() > 1.0 && final_bpm > 30.0 {
+        v2_core::phase_lock::fine_grid_phase_lock_and_beats(f64::from(final_bpm), &nov_v2, false).1
+    } else {
+        res_v2.first_beat_sec
+    };
+
+    (
+        BpmAnalysisReport {
+            bpm: final_bpm,
+            entry_bpm: scaled_entry,
+            exit_bpm: scaled_exit,
+            bpm_min_detected: scaled_min,
+            bpm_max_detected: scaled_max,
+            tempo_drift_bpm: scaled_drift,
+            tempo_drift_pct: scaled_drift_pct,
+            window_iqr_bpm: 0.5,
+            is_variable_bpm: is_variable,
+            bpm_confidence: v2_confidence,
+            bpm_needs_review: is_variable && v2_confidence < 0.85,
+            detected_rhythm_family: family_label,
+            tempo_stability_label: stability_label,
+            tempo_map_points: scaled_anchors,
+        },
+        first_beat_sec,
+    )
 }

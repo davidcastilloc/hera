@@ -149,6 +149,23 @@ describe('OMKF File Manager pure DTO mapping & IPC hydration', () => {
     expect(getAllTracksSpy).not.toHaveBeenCalled();
   });
 
+  it('mapOmkfDtoToTrack strips unverified filename BPM/Camelot hints on scan_level === 0 tracks', () => {
+    const unanalyzed = mapOmkfDtoToTrack(
+      makeSampleDto({
+        id: 'trk-raw-0',
+        bpm: 120.0,
+        camelot: '8A',
+        scan_level: 0,
+        hot_cues: [],
+      }),
+    );
+
+    expect(unanalyzed.scan_level).toBe(0);
+    expect(unanalyzed.bpm).toBeUndefined();
+    expect(unanalyzed.camelot).toBeUndefined();
+    expect(unanalyzed.legacy_bpm).toBe(120.0);
+  });
+
   it('hydrates readFolderCrate, global search, and harmonic candidates directly from detail.tracks', async () => {
     const summary = makeSummary({
       crate_id: 'crate-afro',

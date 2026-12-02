@@ -61,11 +61,18 @@ export default function TrackRow(props: Props) {
 
   const tMeta = track as TrackWithScanMeta & { copy_count?: number };
   const copyCount = tMeta.copy_count ?? 1;
-  const hasBpm = track.bpm != null && track.bpm > 0;
-  const hasCamelot = Boolean(track.camelot && track.camelot.trim().length > 0);
-  const isPendingDsp = (tMeta.scan_level ?? 0) < 1 && (!hasBpm || !hasCamelot);
+  const scanLevel = tMeta.scan_level;
+  const isUnanalyzed = scanLevel === 0;
+  const isQuarantined = scanLevel != null && scanLevel < 0;
+  const hasBpm =
+    !isUnanalyzed && !isQuarantined && track.bpm != null && track.bpm > 0;
+  const hasCamelot =
+    !isUnanalyzed &&
+    !isQuarantined &&
+    Boolean(track.camelot && track.camelot.trim().length > 0);
+  const isPendingDsp = isUnanalyzed && (!hasBpm || !hasCamelot);
   const hasFullCues =
-    (tMeta.scan_level ?? 0) >= 2 ||
+    (scanLevel ?? 0) >= 2 ||
     (track.hot_cues != null && track.hot_cues.length >= 4);
   const isFreshGlow = useScannerStore((s) =>
     Boolean(s.recentlyUpdatedIds[track.id]),
@@ -227,9 +234,9 @@ export default function TrackRow(props: Props) {
             ) : isPendingDsp ? (
               <span
                 {...stylex.props(cellStyles.bpmPending)}
-                title="Detectando BPM…"
+                title="Pendiente de análisis BPM"
               >
-                ···
+                --
               </span>
             ) : (
               '—'

@@ -5,6 +5,7 @@ pub mod folder_watcher;
 mod mini_overlay;
 pub mod omkf_ipc;
 mod p2p_download;
+mod scanner_cache;
 pub mod scanner_governor_os;
 pub mod scanner_intelligence;
 pub mod scanner_v3;

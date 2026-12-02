@@ -1,8 +1,9 @@
-use crate::bpm_engine::v2_core::{
-    consensus_ai::analyze_bpm_consensus_v2,
-    hints::BpmHint,
-    key_engine::detect_song_key,
-    multiband_onset::{extract_multiband_novelty, MultibandNovelty},
+use crate::bpm_engine::{
+    analyze_bpm_consensus, analyze_bpm_consensus_with_grid,
+    v2_core::{
+        hints::BpmHint, key_engine::detect_song_key, multiband_onset::trim_leading_trailing_silence,
+    },
+    ExternalBpmHint,
 };
 use crate::cue_engine::{merge_and_place_8_hot_cues, CueCandidate, CueOrigin};
 use crate::forensics_glitch::{scan_pcm_for_cd_skips, GlitchScanReport};
@@ -80,22 +81,18 @@ pub fn build_waveform_peaks_blob(samples: &[f32], bins: usize) -> Vec<u8> {
     out
 }
 
-fn slice_novelty(nov: &MultibandNovelty, start: usize, end: usize) -> MultibandNovelty {
-    let s = start.min(nov.num_frames);
-    let e = end.min(nov.num_frames).max(s);
-    MultibandNovelty {
-        sub_kick: nov.sub_kick[s..e].to_vec(),
-        low_body: nov.low_body[s..e].to_vec(),
-        perc_clave: nov.perc_clave[s..e].to_vec(),
-        hi_guiro: nov.hi_guiro[s..e].to_vec(),
-        composite: nov.composite[s..e].to_vec(),
-        num_frames: e - s,
-        sample_rate: nov.sample_rate,
-        hop_size: nov.hop_size,
-        onset_fps: nov.onset_fps,
-        trim_offset_sec: nov.trim_offset_sec + (s as f64) / nov.onset_fps.max(1.0),
-        band_ratios: nov.band_ratios,
-    }
+#[inline]
+fn round_bpm_2(bpm: f32) -> f64 {
+    (f64::from(bpm) * 100.0).round() / 100.0
+}
+
+#[inline]
+fn to_external_bpm_hint(hint: Option<BpmHint>) -> Option<ExternalBpmHint> {
+    hint.map(|h| ExternalBpmHint {
+        bpm: h.bpm as f32,
+        genre: None,
+        source: format!("{:?}", h.source),
+    })
 }
 
 pub fn run_full_pass_from_pcm(
@@ -113,36 +110,58 @@ pub fn run_full_pass_from_pcm_with_manual_cues(
     manual_cues: &[CueCandidate],
 ) -> FullPassResult {
     let mut planner = FftPlanner::<f32>::new();
-    let nov = extract_multiband_novelty(samples, sample_rate, 0.0, &mut planner);
-    let bpm_res = analyze_bpm_consensus_v2(&nov, hint);
-    let key_res = detect_song_key(samples, sample_rate, &mut planner);
+    let (trimmed, lead_sec, _trail_sec) = trim_leading_trailing_silence(samples, sample_rate);
+    let (analysis_pcm, analysis_lead) = if trimmed.len() >= 2048 {
+        (trimmed, lead_sec)
+    } else {
+        (samples, 0.0)
+    };
+    let ext_hint = to_external_bpm_hint(hint);
+    let (bpm_report, raw_first_beat) =
+        analyze_bpm_consensus_with_grid(analysis_pcm, sample_rate, analysis_lead, ext_hint.clone());
+    let final_bpm = round_bpm_2(bpm_report.bpm);
+    let key_res = detect_song_key(analysis_pcm, sample_rate, &mut planner);
 
     let dur_sec = (samples.len() as f64) / (sample_rate.max(8_000) as f64);
-    let first_beat = bpm_res.first_beat_sec.clamp(0.0, dur_sec.max(0.0));
+    let first_beat = raw_first_beat.clamp(0.0, dur_sec.max(0.0));
     let loudness = compute_loudness_and_lead_in(samples, sample_rate);
     let rgb_waveform_blob = build_rgb_waveform_blob(samples, sample_rate, 256);
     let glitch_report = scan_pcm_for_cd_skips(samples, sample_rate, 0);
 
-    let (entry_bpm, exit_bpm, is_trans) = if dur_sec >= 75.0 && nov.num_frames >= 256 {
-        let q = nov.num_frames / 4;
-        let nov_in = slice_novelty(&nov, 0, q);
-        let nov_out = slice_novelty(&nov, nov.num_frames - q, nov.num_frames);
-        let bpm_in = analyze_bpm_consensus_v2(&nov_in, hint).bpm;
-        let bpm_out = analyze_bpm_consensus_v2(&nov_out, hint).bpm;
-        if is_transition_candidate(bpm_in, bpm_out) {
-            (Some(bpm_in), Some(bpm_out), true)
+    let min_quarter = (sample_rate.max(8_000) as usize) * 12;
+    let may_be_transition = bpm_report.is_variable_bpm
+        || is_transition_candidate(
+            f64::from(bpm_report.entry_bpm),
+            f64::from(bpm_report.exit_bpm),
+        );
+    let (entry_bpm, exit_bpm, is_trans) =
+        if dur_sec >= 75.0 && may_be_transition && analysis_pcm.len() / 4 >= min_quarter {
+            let q = analysis_pcm.len() / 4;
+            let bpm_in = round_bpm_2(
+                analyze_bpm_consensus(&analysis_pcm[..q], sample_rate, ext_hint.clone()).bpm,
+            );
+            let bpm_out = round_bpm_2(
+                analyze_bpm_consensus(
+                    &analysis_pcm[analysis_pcm.len() - q..],
+                    sample_rate,
+                    ext_hint,
+                )
+                .bpm,
+            );
+            if is_transition_candidate(bpm_in, bpm_out) {
+                (Some(bpm_in), Some(bpm_out), true)
+            } else {
+                (None, None, false)
+            }
         } else {
             (None, None, false)
-        }
-    } else {
-        (None, None, false)
-    };
+        };
 
     let structure = crate::structure::analyze_structure_and_style(
         samples,
         sample_rate,
         Some(dur_sec as f32),
-        Some(bpm_res.bpm as f32),
+        Some(final_bpm as f32),
     );
     let base_4_cues: Vec<CueCandidate> = structure
         .hot_cues
@@ -160,7 +179,7 @@ pub fn run_full_pass_from_pcm_with_manual_cues(
     let merged_cues = merge_and_place_8_hot_cues(
         samples,
         sample_rate,
-        bpm_res.bpm,
+        final_bpm,
         first_beat,
         loudness.first_audible_sec,
         &base_4_cues,
@@ -179,7 +198,7 @@ pub fn run_full_pass_from_pcm_with_manual_cues(
         .collect();
 
     FullPassResult {
-        bpm: bpm_res.bpm,
+        bpm: final_bpm,
         camelot_key: key_res.camelot,
         first_beat_seconds: first_beat,
         hot_cues,

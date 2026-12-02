@@ -62,7 +62,10 @@ export default function HeraDjToolbar({
   const unanalyzedTrackIds = useMemo(
     () =>
       tracks
-        .filter((t) => ((t as TrackWithScanMeta).scan_level ?? 0) < 2)
+        .filter((t) => {
+          const lvl = (t as TrackWithScanMeta).scan_level ?? 0;
+          return lvl >= 0 && lvl < 2;
+        })
         .map((t) => t.id),
     [tracks],
   );

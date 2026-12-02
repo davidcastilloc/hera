@@ -1,13 +1,18 @@
 //! Unified OMKF filesystem + SQLite scanner queue and honest telemetry counters.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Runtime};
 
 fn fs_discovered_queue() -> &'static Mutex<Vec<(String, String)>> {
     static Q: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    Q.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn fs_promoted_queue() -> &'static Mutex<Vec<(String, i8)>> {
+    static Q: OnceLock<Mutex<Vec<(String, i8)>>> = OnceLock::new();
     Q.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -26,8 +31,28 @@ pub fn drain_fs_discovered_tracks() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
+/// Registers FS tracks promoted directly to `P0Immediate` for telemetry accounting only
+/// (without re-enqueueing them onto `P2FastBackground`).
+pub fn record_fs_promoted_tracks(items: Vec<(String, i8)>) {
+    if !items.is_empty()
+        && let Ok(mut g) = fs_promoted_queue().lock()
+    {
+        g.extend(items);
+    }
+}
+
+pub fn drain_fs_promoted_tracks() -> Vec<(String, i8)> {
+    fs_promoted_queue()
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default()
+}
+
 pub fn clear_fs_discovered_queue() {
     if let Ok(mut g) = fs_discovered_queue().lock() {
+        g.clear();
+    }
+    if let Ok(mut g) = fs_promoted_queue().lock() {
         g.clear();
     }
 }
@@ -70,9 +95,10 @@ impl FsScanSessionTracker {
         if self.db_ids.contains(id) {
             return;
         }
-        if let Some(slot) = self.fs_levels.get_mut(id) {
-            *slot = if level < 0 { -1 } else { (*slot).max(level) };
-        }
+        self.fs_levels
+            .entry(id.to_string())
+            .and_modify(|slot| *slot = if level < 0 { -1 } else { (*slot).max(level) })
+            .or_insert(if level < 0 { -1 } else { level });
     }
 
     pub fn remove_ids(&mut self, ids: &[String]) {
@@ -127,21 +153,104 @@ impl FsScanSessionTracker {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct RateSample {
+    at: Instant,
+    fast_done: usize,
+    full_done: usize,
+}
+
 pub struct TelemetryRateState {
-    pub last_calc_time: Instant,
-    pub last_completed: usize,
+    samples: VecDeque<RateSample>,
     pub ema_tps: f64,
+    ema_stage_rate: f64,
     pub was_idle: bool,
 }
 
 impl Default for TelemetryRateState {
     fn default() -> Self {
         Self {
-            last_calc_time: Instant::now(),
-            last_completed: 0,
+            samples: VecDeque::new(),
             ema_tps: 0.0,
+            ema_stage_rate: 0.0,
             was_idle: true,
         }
+    }
+}
+
+impl TelemetryRateState {
+    pub fn sample_at(&mut self, now: Instant, counts: CombinedScannerCounts) -> (f64, u64) {
+        if !counts.is_busy {
+            self.samples.clear();
+            self.ema_tps = 0.0;
+            self.ema_stage_rate = 0.0;
+            return (0.0, 0);
+        }
+        if self.was_idle || self.samples.is_empty() {
+            self.samples.clear();
+            self.ema_tps = 0.0;
+            self.ema_stage_rate = 0.0;
+            self.samples.push_back(RateSample {
+                at: now,
+                fast_done: counts.fast_done,
+                full_done: counts.full_done,
+            });
+            return (0.0, 0);
+        }
+        let should_push = self.samples.back().is_none_or(|last| {
+            now.saturating_duration_since(last.at) >= Duration::from_millis(500)
+        });
+        if should_push {
+            self.samples.push_back(RateSample {
+                at: now,
+                fast_done: counts.fast_done,
+                full_done: counts.full_done,
+            });
+        }
+        let window = Duration::from_secs(6);
+        while self.samples.len() > 2
+            && self
+                .samples
+                .front()
+                .is_some_and(|old| now.saturating_duration_since(old.at) > window)
+        {
+            self.samples.pop_front();
+        }
+        if let Some(oldest) = self.samples.front() {
+            let elapsed = now.saturating_duration_since(oldest.at).as_secs_f64();
+            if elapsed >= 1.2 {
+                let d_fast = counts.fast_done.saturating_sub(oldest.fast_done);
+                let d_full = counts.full_done.saturating_sub(oldest.full_done);
+                let d_stages = d_fast + d_full;
+                // When direct P0 full-pass advances both fast & full together (0 -> 2),
+                // report actual tracks/sec instead of double-counting both stages.
+                let d_tracks = if d_fast > 0 && d_full > 0 {
+                    d_fast.max(d_full)
+                } else {
+                    d_stages
+                };
+                let win_stage_rate = (d_stages as f64) / elapsed;
+                let win_tps = (d_tracks as f64) / elapsed;
+                self.ema_stage_rate = if self.ema_stage_rate == 0.0 {
+                    win_stage_rate
+                } else {
+                    0.82 * self.ema_stage_rate + 0.18 * win_stage_rate
+                };
+                self.ema_tps = if self.ema_tps == 0.0 {
+                    win_tps
+                } else {
+                    0.82 * self.ema_tps + 0.18 * win_tps
+                };
+            }
+        }
+        let rem_stages = counts.total.saturating_sub(counts.fast_done)
+            + counts.total.saturating_sub(counts.full_done);
+        let eta = if self.ema_stage_rate > 0.1 && rem_stages > 0 {
+            (rem_stages as f64 / self.ema_stage_rate).round() as u64
+        } else {
+            0
+        };
+        ((self.ema_tps * 10.0).round() / 10.0, eta)
     }
 }
 
@@ -156,31 +265,13 @@ pub fn emit_combined_scanner_telemetry<R: Runtime>(
     if !(counts.is_busy || updates_flushed || !rate.was_idle) {
         return;
     }
-    let elapsed_sec = rate.last_calc_time.elapsed().as_secs_f64();
-    let completed_now = counts.fast_done + counts.full_done;
-    if elapsed_sec >= 1.0 {
-        let inst = (completed_now.saturating_sub(rate.last_completed) as f64) / elapsed_sec;
-        rate.ema_tps = if rate.ema_tps == 0.0 {
-            inst
-        } else {
-            0.7 * rate.ema_tps + 0.3 * inst
-        };
-        rate.last_completed = completed_now;
-        rate.last_calc_time = Instant::now();
-    }
-    let rem = counts.total.saturating_sub(counts.fast_done)
-        + counts.total.saturating_sub(counts.full_done);
-    let eta = if counts.is_busy && rate.ema_tps > 0.1 {
-        (rem as f64 / rate.ema_tps).round() as u64
-    } else {
-        0
-    };
+    let (tracks_per_sec, eta) = rate.sample_at(Instant::now(), counts);
     let ev = serde_json::json!({
         "phase": if counts.is_busy { "analyzing" } else { "idle" },
         "fastDone": counts.fast_done,
         "fullDone": counts.full_done,
         "total": counts.total,
-        "tracksPerSec": if counts.is_busy { (rate.ema_tps * 10.0).round() / 10.0 } else { 0.0 },
+        "tracksPerSec": tracks_per_sec,
         "etaSec": eta,
         "governorActive": governor_active,
         "externalBoothMode": external_booth_mode,
@@ -233,5 +324,65 @@ mod tests {
         let cancelled = tracker.combine(38, 38, 0, 0, 0, true);
         assert!(!cancelled.is_busy);
         assert_eq!(cancelled.total, 38);
+    }
+
+    #[test]
+    fn test_telemetry_rate_state_resets_on_idle_and_reports_honest_full_pass_speed() {
+        let mut rate = TelemetryRateState::default();
+        let t0 = Instant::now();
+
+        // First busy tick after idle must NOT spike even when 500 tracks were already done earlier
+        let (tps0, eta0) = rate.sample_at(
+            t0,
+            CombinedScannerCounts {
+                total: 600,
+                fast_done: 500,
+                full_done: 500,
+                is_busy: true,
+            },
+        );
+        rate.was_idle = false;
+        assert_eq!((tps0, eta0), (0.0, 0));
+
+        // 4 seconds later, 8 tracks completed direct 0 -> 2 (2.0 tracks/sec, 92 remaining -> ~46s ETA)
+        let (tps1, eta1) = rate.sample_at(
+            t0 + Duration::from_secs(4),
+            CombinedScannerCounts {
+                total: 600,
+                fast_done: 508,
+                full_done: 508,
+                is_busy: true,
+            },
+        );
+        assert!((tps1 - 2.0).abs() <= 0.15, "expected ~2.0/s, got {tps1}");
+        assert!((40..=52).contains(&eta1), "expected ~46s ETA, got {eta1}s");
+
+        // 1.5s quiet gap while decoding a large file stays smooth without collapsing to 0
+        let (tps2, eta2) = rate.sample_at(
+            t0 + Duration::from_millis(5500),
+            CombinedScannerCounts {
+                total: 600,
+                fast_done: 508,
+                full_done: 508,
+                is_busy: true,
+            },
+        );
+        assert!(tps2 >= 1.5, "rolling window must stay smooth, got {tps2}");
+        assert!(
+            (40..=65).contains(&eta2),
+            "ETA must not wildly spike, got {eta2}"
+        );
+
+        // Idle clears state cleanly
+        let (tps_idle, eta_idle) = rate.sample_at(
+            t0 + Duration::from_secs(6),
+            CombinedScannerCounts {
+                total: 600,
+                fast_done: 600,
+                full_done: 600,
+                is_busy: false,
+            },
+        );
+        assert_eq!((tps_idle, eta_idle), (0.0, 0));
     }
 }

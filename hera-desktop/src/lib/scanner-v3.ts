@@ -175,9 +175,67 @@ export const useScannerStore = create<ScannerStoreState>((set, get) => ({
     set({ externalBoothMode: enabled, governorActive: enabled }),
   setSonicTwins: (sonicTwins) => set({ sonicTwins }),
   queueFrozenPatches: (patches) =>
-    set((state) => ({
-      pendingFrozenPatches: [...state.pendingFrozenPatches, ...patches],
-    })),
+    set((state) => {
+      if (!patches || patches.length === 0) return state;
+      const byId = new Map<string, ScannerRowPatch>();
+      for (const existing of state.pendingFrozenPatches) {
+        byId.set(existing.track_id, existing);
+      }
+      for (const incoming of patches) {
+        const prev = byId.get(incoming.track_id);
+        if (!prev) {
+          byId.set(incoming.track_id, incoming);
+        } else {
+          byId.set(incoming.track_id, {
+            ...prev,
+            bpm: incoming.bpm != null ? incoming.bpm : prev.bpm,
+            camelot: incoming.camelot != null ? incoming.camelot : prev.camelot,
+            energy: incoming.energy != null ? incoming.energy : prev.energy,
+            duration:
+              incoming.duration != null ? incoming.duration : prev.duration,
+            hot_cues:
+              incoming.hot_cues != null ? incoming.hot_cues : prev.hot_cues,
+            scan_level:
+              incoming.scan_level != null
+                ? incoming.scan_level
+                : prev.scan_level,
+            is_transition_candidate:
+              incoming.is_transition_candidate != null
+                ? incoming.is_transition_candidate
+                : prev.is_transition_candidate,
+            is_fake_320kbps:
+              incoming.is_fake_320kbps != null
+                ? incoming.is_fake_320kbps
+                : prev.is_fake_320kbps,
+            waveform_peaks_b64:
+              incoming.waveform_peaks_b64 != null
+                ? incoming.waveform_peaks_b64
+                : prev.waveform_peaks_b64,
+            has_audio_skips:
+              incoming.has_audio_skips != null
+                ? incoming.has_audio_skips
+                : prev.has_audio_skips,
+            is_variable_bpm:
+              incoming.is_variable_bpm != null
+                ? incoming.is_variable_bpm
+                : prev.is_variable_bpm,
+            has_intro_vocals:
+              incoming.has_intro_vocals != null
+                ? incoming.has_intro_vocals
+                : prev.has_intro_vocals,
+            has_outro_vocals:
+              incoming.has_outro_vocals != null
+                ? incoming.has_outro_vocals
+                : prev.has_outro_vocals,
+            replay_gain_db:
+              incoming.replay_gain_db != null
+                ? incoming.replay_gain_db
+                : prev.replay_gain_db,
+          });
+        }
+      }
+      return { pendingFrozenPatches: Array.from(byId.values()) };
+    }),
   clearFrozenPatches: () => {
     const pending = get().pendingFrozenPatches;
     set({ pendingFrozenPatches: [] });
@@ -281,15 +339,15 @@ export function getTrackLoadMetadata(
 export async function cancelBackgroundScan(): Promise<boolean> {
   try {
     const res = await invoke<boolean>('plugin:hera-dj|scanner_cancel_scan');
-    useScannerStore.setState({ phase: 'idle' });
+    useScannerStore.setState({ phase: 'idle', tracksPerSec: 0, etaSec: 0 });
     return res ?? true;
   } catch {
     try {
       const res = await invoke<boolean>('plugin:hera-dj|cancel_library_scan');
-      useScannerStore.setState({ phase: 'idle' });
+      useScannerStore.setState({ phase: 'idle', tracksPerSec: 0, etaSec: 0 });
       return res ?? true;
     } catch {
-      useScannerStore.setState({ phase: 'idle' });
+      useScannerStore.setState({ phase: 'idle', tracksPerSec: 0, etaSec: 0 });
       return false;
     }
   }

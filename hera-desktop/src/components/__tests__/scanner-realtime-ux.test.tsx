@@ -34,11 +34,16 @@ import type { HotCuePin, Track } from '../../generated/typings';
 import type { ScannerRowPatch, TrackWithScanMeta } from '../../lib/scanner-v3';
 
 const {
+  applyPatchesToCaches,
   applyRowPatchesToTracks,
+  flushFrozenPatches,
+  handleIncomingScannerRowPatches,
   mergeIncomingTrackBatch,
   removeTrackIds,
   shouldFreezeSortPatches,
 } = await import('../LibraryEvents');
+const { default: queryClient } = await import('../../lib/query-client');
+const { useScannerStore } = await import('../../lib/scanner-v3');
 const { default: TrackListStates } = await import('../TrackListStates');
 const { default: TrackRow } = await import('../TrackRow');
 const { default: useLibraryStore } = await import('../../lib/store');
@@ -138,7 +143,7 @@ describe('scanner-realtime-ux pure helpers', () => {
     expect(meta.is_fake_320kbps).toBe(false);
   });
 
-  it('shouldFreezeSortPatches returns true only when pointer inside AND sorted by Bpm or Camelot', () => {
+  it('shouldFreezeSortPatches freezes on BPM/Camelot when pointer inside OR playing, without dropping patches', () => {
     expect(shouldFreezeSortPatches(true, 'Bpm')).toBe(true);
     expect(shouldFreezeSortPatches(true, 'Camelot')).toBe(true);
     expect(shouldFreezeSortPatches(false, 'Bpm')).toBe(false);
@@ -146,6 +151,108 @@ describe('scanner-realtime-ux pure helpers', () => {
     expect(shouldFreezeSortPatches(true, 'Title')).toBe(false);
     expect(shouldFreezeSortPatches(true, 'Artist')).toBe(false);
     expect(shouldFreezeSortPatches(true, undefined)).toBe(false);
+    // While playing: freeze only when sorted by Bpm/Camelot, otherwise apply live
+    expect(shouldFreezeSortPatches(false, 'Bpm', true)).toBe(true);
+    expect(shouldFreezeSortPatches(false, 'Camelot', true)).toBe(true);
+    expect(shouldFreezeSortPatches(false, 'Title', true)).toBe(false);
+    expect(shouldFreezeSortPatches(false, undefined, true)).toBe(false);
+  });
+
+  it('handleIncomingScannerRowPatches never drops patches while playing and syncs folder & sidebar summaries', () => {
+    const unanalyzed: Track = {
+      ...mockTrack2,
+      id: 'trk-sync-1',
+      bpm: undefined,
+      camelot: undefined,
+      scan_level: 0,
+    };
+    const crateSummary = {
+      crate_id: 'crate-live',
+      folder_path: '/music/Live',
+      display_name: 'Live',
+      tree_seal_64: '0',
+      track_count: 1,
+      video_count: 0,
+      full_count: 0,
+      bpm_min: null,
+      bpm_max: null,
+      dominant_camelot: null,
+      dominant_genre: null,
+      era_span: null,
+      lufs_avg: null,
+      has_custom_rules: false,
+      updated_at_unix_ms: 0,
+      parent_crate_id: null,
+      rel_path: 'Live',
+      depth: 0,
+      subfolder_count: 0,
+    };
+    useLibraryStore.setState({ tracks: [unanalyzed] });
+    useScannerStore.getState().clearFrozenPatches();
+    queryClient.setQueryData(['omkf-folder-crates'], [crateSummary]);
+    queryClient.setQueryData(['omkf-folder-crate-detail', 'crate-live'], {
+      detail: {
+        summary: crateSummary,
+        rules_markdown: '',
+        ledger_entries: [],
+        track_ids: ['trk-sync-1'],
+        hydrated_from_omkf: false,
+        disk_online: true,
+        subfolders: [],
+        tracks: [],
+      },
+      tracks: [unanalyzed],
+    });
+
+    // While playing & sorted by Bpm: patches are frozen (NOT dropped) and deduplicated by track_id
+    const res1 = handleIncomingScannerRowPatches(
+      [{ track_id: 'trk-sync-1', bpm: 95.0, camelot: '7A', scan_level: 1 }],
+      { isPointerInsideTable: false, isPlaying: true, sortBy: 'Bpm' },
+    );
+    const res2 = handleIncomingScannerRowPatches(
+      [{ track_id: 'trk-sync-1', bpm: 95.0, scan_level: 2 }],
+      { isPointerInsideTable: false, isPlaying: true, sortBy: 'Bpm' },
+    );
+    expect(res1).toBe('frozen');
+    expect(res2).toBe('frozen');
+    expect(useScannerStore.getState().pendingFrozenPatches).toHaveLength(1);
+    expect(useScannerStore.getState().pendingFrozenPatches[0]).toMatchObject({
+      track_id: 'trk-sync-1',
+      bpm: 95.0,
+      camelot: '7A',
+      scan_level: 2,
+    });
+
+    // Flushing frozen patches updates store, detail summary, AND sidebar folder crates synchronously
+    flushFrozenPatches();
+    expect(useLibraryStore.getState().tracks[0]?.bpm).toBe(95.0);
+    expect(useLibraryStore.getState().tracks[0]?.scan_level).toBe(2);
+    const sidebar = queryClient.getQueryData<(typeof crateSummary)[]>([
+      'omkf-folder-crates',
+    ]);
+    expect(sidebar?.[0]?.full_count).toBe(1);
+    expect(sidebar?.[0]?.bpm_min).toBe(95.0);
+    expect(sidebar?.[0]?.bpm_max).toBe(95.0);
+    expect(sidebar?.[0]?.dominant_camelot).toBe('7A');
+
+    // While playing & sorted by Title: patches apply immediately without waiting
+    const res3 = handleIncomingScannerRowPatches(
+      [{ track_id: 'trk-sync-1', bpm: 96.0, scan_level: 2 }],
+      { isPointerInsideTable: false, isPlaying: true, sortBy: 'Title' },
+    );
+    expect(res3).toBe('applied');
+    expect(useLibraryStore.getState().tracks[0]?.bpm).toBe(96.0);
+
+    // Direct applyPatchesToCaches also keeps sidebar synced
+    applyPatchesToCaches([
+      { track_id: 'trk-sync-1', bpm: 97.5, camelot: '8A', scan_level: 2 },
+    ]);
+    const sidebarAfter = queryClient.getQueryData<(typeof crateSummary)[]>([
+      'omkf-folder-crates',
+    ]);
+    expect(sidebarAfter?.[0]?.bpm_max).toBe(97.5);
+    expect(sidebarAfter?.[0]?.dominant_camelot).toBe('8A');
+    queryClient.clear();
   });
 });
 
@@ -199,7 +306,33 @@ describe('scanner-realtime-ux UI components', () => {
     );
 
     expect(html).toContain('--:--');
+    expect(html).toContain('--');
     expect(html).toContain('···');
+    expect(html).not.toContain('8A');
+  });
+
+  it('TrackRow hides unverified filename BPM/Camelot hints when scan_level === 0 (shows -- until analyzed)', () => {
+    const unanalyzedWithHint: Track = {
+      ...mockTrack1,
+      id: 'hint-only-1',
+      bpm: 120.0,
+      camelot: '8A',
+      scan_level: 0,
+    };
+
+    const html = renderToStaticMarkup(
+      <TrackRow
+        track={unanalyzedWithHint}
+        index={0}
+        selected={false}
+        onTrackSelect={() => {}}
+        onContextMenu={() => {}}
+        onPlaybackStart={() => {}}
+      />,
+    );
+
+    expect(html).toContain('--');
+    expect(html).not.toContain('120.0');
     expect(html).not.toContain('8A');
   });
 

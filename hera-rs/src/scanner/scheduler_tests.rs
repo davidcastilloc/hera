@@ -181,6 +181,24 @@ fn test_cancel_and_drain_background_returns_drained_count() {
 }
 
 #[test]
+fn test_cancel_and_drain_all_clears_p0_p1_p2_p3_and_preserves_completed_levels() {
+    let sched = ScanScheduler::new(4);
+    sched.seed_completed_levels(vec![("already_done".to_string(), 2)]);
+    sched.enqueue_or_promote("p0_a", ScanPriority::P0Immediate);
+    sched.enqueue_or_promote("p0_b", ScanPriority::P0Immediate);
+    sched.enqueue_or_promote("p1_a", ScanPriority::P1Viewport);
+    sched.enqueue_or_promote("p2_a", ScanPriority::P2FastBackground);
+    sched.enqueue_or_promote("p3_a", ScanPriority::P3FullElastic);
+    assert_eq!(sched.pending_count(), 5);
+
+    let drained = sched.cancel_and_drain_all();
+    assert_eq!(drained, 5);
+    assert_eq!(sched.pending_count(), 0);
+    assert_eq!(sched.pop_next(), None);
+    assert_eq!(sched.completed_level_of("already_done"), Some(2));
+}
+
+#[test]
 fn test_deck_playing_hard_pauses_workers_to_zero_and_wakes_on_stop() {
     let sched = Arc::new(ScanScheduler::new(4));
     sched.enqueue_or_promote("t-1", ScanPriority::P0Immediate);

@@ -306,6 +306,20 @@ impl ScanScheduler {
         drained
     }
 
+    /// Drena TODAS las colas pendientes (P0..P3) al cancelar explícitamente, despierta workers
+    /// y devuelve el número total de trabajos cancelados.
+    pub fn cancel_and_drain_all(&self) -> usize {
+        let mut guard = self.inner.lock().unwrap();
+        for q in &mut guard.queues {
+            q.clear();
+        }
+        let drained = guard.in_flight_or_queued.len();
+        guard.in_flight_or_queued.clear();
+        drop(guard);
+        self.cv.notify_all();
+        drained
+    }
+
     /// Limpia colas P2 (FastBackground) y P3 (FullElastic), preservando P0 y P1.
     pub fn clear_background_queues(&self) {
         let _ = self.cancel_and_drain_background();
