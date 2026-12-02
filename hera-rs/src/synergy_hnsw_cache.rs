@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-#[cfg(feature = "native")]
+#[cfg(feature = "hnsw")]
 use usearch::Index;
 
 static CACHE_HITS: AtomicUsize = AtomicUsize::new(0);
@@ -39,17 +39,17 @@ pub fn compute_embeddings_fingerprint(embeddings: &[[f32; 64]]) -> u64 {
     hash
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "hnsw")]
 pub struct CachedCatalogHnsw {
     pub fingerprint: u64,
     pub count: usize,
     pub index: Index,
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "hnsw")]
 static GLOBAL_HNSW_CACHE: Mutex<Option<CachedCatalogHnsw>> = Mutex::new(None);
 
-#[cfg(feature = "native")]
+#[cfg(feature = "hnsw")]
 pub fn query_or_build_cached_hnsw(
     embeddings: &[[f32; 64]],
     probes: &[[f32; 64]],
@@ -140,10 +140,10 @@ pub fn query_or_build_cached_hnsw(
     Ok(selected)
 }
 
-#[cfg(not(feature = "native"))]
+#[cfg(not(feature = "hnsw"))]
 static CACHED_FALLBACK_FP: Mutex<Option<u64>> = Mutex::new(None);
 
-#[cfg(not(feature = "native"))]
+#[cfg(not(feature = "hnsw"))]
 pub fn query_or_build_cached_hnsw(
     embeddings: &[[f32; 64]],
     probes: &[[f32; 64]],

@@ -2409,7 +2409,7 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(feature = "quic-p2p")]
     #[tokio::test]
     async fn iroh_provider_and_separate_leecher_transfer_shard_with_reused_endpoint() {
         use std::collections::HashMap;
@@ -2468,7 +2468,7 @@ mod tests {
             .contains("HERA_ERR_SHARD_NOT_FOUND"));
     }
 
-    #[cfg(feature = "native")]
+    #[cfg(feature = "quic-p2p")]
     #[tokio::test]
     async fn iroh_leecher_times_out_fast_on_stalled_or_unreachable_peer() {
         let leecher = crate::p2p::IrohQuicAdapter::new("hera-quic-stalled-leecher", true);

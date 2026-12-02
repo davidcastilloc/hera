@@ -1,14 +1,14 @@
 mod analyze;
 mod dispatch_core;
 mod dispatch_swarm;
-#[cfg(feature = "native")]
+#[cfg(feature = "rmcp-stdio")]
 pub mod rmcp_server;
-#[cfg(all(test, feature = "native"))]
+#[cfg(all(test, feature = "rmcp-stdio"))]
 mod rmcp_tests;
 mod schemas_core;
 mod schemas_swarm;
 
-#[cfg(feature = "native")]
+#[cfg(feature = "rmcp-stdio")]
 pub use rmcp_server::{build_rmcp_tools, serve_mcp_io_rmcp, serve_mcp_stdio_rmcp, HeraRmcpServer};
 
 use crate::p2p::P2PMeshState;
@@ -153,7 +153,7 @@ pub fn dispatch_tool_call(name: &str, args: Value, state: &P2PMeshState) -> Resu
 }
 
 /// Run the official `rmcp` MCP Server over `stdin`/`stdout` (`hera-node --mcp`).
-#[cfg(feature = "native")]
+#[cfg(feature = "rmcp-stdio")]
 pub fn run_mcp_stdio_loop(state: P2PMeshState) {
     let outcome = match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {

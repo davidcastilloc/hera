@@ -22,6 +22,8 @@ pub mod dsp_chain;
 mod dsp_tests;
 #[cfg(feature = "native")]
 mod hub;
+#[cfg(feature = "native")]
+mod master_bus;
 mod mixer;
 #[cfg(feature = "native")]
 mod prefix_decode;

@@ -94,6 +94,37 @@ fn test_fundsp_master_bus_soft_clips_hot_signals_and_sanitizes_nans() {
 }
 
 #[test]
+fn test_pure_rust_master_bus_blocks_dc_and_passes_midband_audio() {
+    let mut bus = MasterDspBus::new(48_000);
+    let mut dc = vec![0.5_f32; 4096 * 2];
+    bus.process_interleaved_in_place(&mut dc, 1.0);
+    let tail_max = dc[dc.len() - 64..]
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        tail_max < 0.03,
+        "12 Hz DC blocker must attenuate steady DC bias, tail_max={tail_max}"
+    );
+
+    let mut sine = Vec::with_capacity(2048 * 2);
+    for i in 0..2048 {
+        let s = (std::f32::consts::TAU * 1_000.0 * (i as f32) / 48_000.0).sin() * 0.4;
+        sine.push(s);
+        sine.push(-s);
+    }
+    bus.process_interleaved_in_place(&mut sine, 1.0);
+    let mid_peak = sine[sine.len() - 256..]
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        (0.30..=0.50).contains(&mid_peak),
+        "1 kHz midband signal should pass cleanly through master bus, mid_peak={mid_peak}"
+    );
+}
+
+#[test]
 fn test_realfft_32_bin_spectrum_and_rtrb_telemetry_on_124_bpm_kick_plus_sheen() {
     let sr = 48_000u32;
     let mut analyzer = RealTimeSpectrumAnalyzer::new(sr);

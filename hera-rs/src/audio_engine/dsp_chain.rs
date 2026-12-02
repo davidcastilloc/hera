@@ -1,9 +1,8 @@
-//! Real-time Pro-DJ DSP Chain (`rubato` sinc resampler, `fundsp` master bus, `realfft` 32-bin
+//! Real-time Pro-DJ DSP Chain (`rubato` sinc resampler, pure-Rust master bus, `realfft` 32-bin
 //! logarithmic spectrum analyzer, and `rtrb` wait-free SPSC telemetry ring).
 
 use std::sync::Arc;
 
-use fundsp::prelude32::{dcblock_hz, highshelf_hz, lowshelf_hz, shape, AudioUnit, Tanh};
 use realfft::num_complex::Complex;
 use realfft::{RealFftPlanner, RealToComplex};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -14,6 +13,7 @@ use rubato::{
 };
 use serde::{Deserialize, Serialize};
 
+pub use super::master_bus::MasterDspBus;
 use super::PreallocatedDeckBuffer;
 
 /// Number of logarithmically spaced visual/DSP spectrum bins per telemetry frame.
@@ -130,68 +130,6 @@ pub fn resample_deck_buffer_fast_prefix(
         .hot_cues
         .map(|cue| ((cue.frame_index as f64) * ratio).round().max(0.0) as u64);
     PreallocatedDeckBuffer::from_stereo_frames(stereo, target_sample_rate, scaled_cues)
-}
-
-/// Zero-allocation stereo master bus (`fundsp::prelude32`): 12 Hz DC-blocker, subtle club
-/// low/high shelves, and analog-style `Tanh` soft-clipping safety stage.
-pub struct MasterDspBus {
-    unit: Box<dyn AudioUnit>,
-}
-
-impl MasterDspBus {
-    /// Build and pre-allocate the stereo `fundsp` master stage at `sample_rate`.
-    pub fn new(sample_rate: u32) -> Self {
-        let left = dcblock_hz(12.0)
-            >> lowshelf_hz(90.0, 0.707, 1.02)
-            >> highshelf_hz(11_500.0, 0.707, 1.02)
-            >> shape(Tanh(1.0));
-        let right = dcblock_hz(12.0)
-            >> lowshelf_hz(90.0, 0.707, 1.02)
-            >> highshelf_hz(11_500.0, 0.707, 1.02)
-            >> shape(Tanh(1.0));
-        let mut unit: Box<dyn AudioUnit> = Box::new(left | right);
-        unit.set_sample_rate(f64::from(sample_rate.max(8_000)));
-        unit.allocate();
-        Self { unit }
-    }
-
-    /// Process interleaved `(L, R)` samples in-place with zero heap allocations and NaN protection.
-    pub fn process_interleaved_in_place(
-        &mut self,
-        interleaved_stereo: &mut [f32],
-        master_gain: f32,
-    ) {
-        let gain = if master_gain.is_finite() {
-            master_gain.clamp(0.0, 2.0)
-        } else {
-            0.0
-        };
-        let mut out_pair = [0.0_f32; 2];
-        let (frames_slice, _) = interleaved_stereo.as_chunks_mut::<2>();
-        for frame in frames_slice {
-            let in_l = if frame[0].is_finite() {
-                frame[0] * gain
-            } else {
-                0.0
-            };
-            let in_r = if frame[1].is_finite() {
-                frame[1] * gain
-            } else {
-                0.0
-            };
-            self.unit.tick(&[in_l, in_r], &mut out_pair);
-            frame[0] = if out_pair[0].is_finite() {
-                out_pair[0].clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            frame[1] = if out_pair[1].is_finite() {
-                out_pair[1].clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-        }
-    }
 }
 
 /// Real-time zero-allocation 32-bin logarithmic spectrum + 4-band RMS + L/R meter (`realfft`).

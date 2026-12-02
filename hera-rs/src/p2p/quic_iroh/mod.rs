@@ -53,7 +53,7 @@ pub trait SwarmQuicTransport {
 pub struct IrohQuicAdapter {
     pub node_id: String,
     pub bind_loopback_only: bool,
-    #[cfg(feature = "native")]
+    #[cfg(feature = "quic-p2p")]
     pub endpoint: std::sync::Arc<tokio::sync::OnceCell<iroh::Endpoint>>,
 }
 
@@ -62,9 +62,22 @@ impl IrohQuicAdapter {
         Self {
             node_id: node_id.into(),
             bind_loopback_only,
-            #[cfg(feature = "native")]
+            #[cfg(feature = "quic-p2p")]
             endpoint: std::sync::Arc::new(tokio::sync::OnceCell::new()),
         }
+    }
+
+    #[cfg(not(feature = "quic-p2p"))]
+    pub async fn fetch_verified_shard_from_ticket(
+        &self,
+        _ticket: &str,
+        _shard_id: &str,
+        _expected_sha256: Option<&str>,
+    ) -> Result<QuicShardTransferReceipt, String> {
+        Err(
+            "Iroh QUIC transport is disabled in this lean build; use the UDP/HTTP P2P transport or compile with `--features quic-p2p`."
+                .to_string(),
+        )
     }
 }
 
@@ -74,5 +87,5 @@ impl SwarmQuicTransport for IrohQuicAdapter {
     }
 }
 
-#[cfg(feature = "native")]
+#[cfg(feature = "quic-p2p")]
 mod peer_transfer;
