@@ -95,7 +95,7 @@ pub async fn apply_scanner_batch_updates(
     if updates.is_empty() {
         return Ok(());
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     for u in updates {
         let cur: Option<(String, Option<f64>, Option<String>, i64)> = sqlx::query_as(
             "SELECT path, legacy_bpm, hot_cues, user_locked_cues FROM tracks WHERE id = ?",
@@ -264,7 +264,7 @@ pub async fn delete_short_sfx_tracks(conn: &mut SqliteConnection, ids: &[String]
     if ids.is_empty() {
         return Ok(());
     }
-    let mut tx = conn.begin().await?;
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
     for id in ids {
         sqlx::query("DELETE FROM tracks WHERE id = ?")
             .bind(id)

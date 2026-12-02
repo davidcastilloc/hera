@@ -129,6 +129,26 @@ function ViewRoot() {
   }, [navigate, toggleMiniMode]);
 
   useEffect(() => {
+    const onWindowError = (event: ErrorEvent) => {
+      logAndNotifyError(
+        event.error ?? event.message,
+        'UnhandledWindowError',
+        false,
+        true,
+      );
+    };
+    const onUnhandledRejection = (event: PromiseRejectionEvent) => {
+      logAndNotifyError(event.reason, 'UnhandledPromiseRejection', false, true);
+    };
+    window.addEventListener('error', onWindowError);
+    window.addEventListener('unhandledrejection', onUnhandledRejection);
+    return () => {
+      window.removeEventListener('error', onWindowError);
+      window.removeEventListener('unhandledrejection', onUnhandledRejection);
+    };
+  }, []);
+
+  useEffect(() => {
     if (isTauri()) {
       info(`Navigated to: ${location.pathname}`).catch(() => {});
     } else {

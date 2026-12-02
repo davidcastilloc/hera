@@ -45,7 +45,7 @@ fn wal_connect_options(database_path: &Path, create_if_missing: bool) -> SqliteC
         .auto_vacuum(SqliteAutoVacuum::Incremental)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(std::time::Duration::from_secs(5))
+        .busy_timeout(std::time::Duration::from_secs(30))
         .pragma("temp_store", "MEMORY")
         .pragma("cache_size", "-64000")
         .pragma("mmap_size", "268435456")
@@ -643,5 +643,79 @@ mod tests {
 
         state.read_pool.close().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_wal_writer_busy_timeout_is_30s_and_begin_immediate_prevents_upgrade_busy() {
+        let dir = std::env::temp_dir().join(format!(
+            "hera_sql_busy_repro_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("hera.db");
+
+        let state = setup_at_path(&db_path).await.expect("setup_at_path");
+        {
+            let mut writer = state.get_lock().await;
+            let (busy_ms,): (i64,) = sqlx::query_as("PRAGMA busy_timeout;")
+                .fetch_one(&mut writer.connection)
+                .await
+                .unwrap();
+            assert!(
+                busy_ms >= 30_000,
+                "Expected busy_timeout >= 30000ms for DJ booth resilience, got {busy_ms}ms"
+            );
+        }
+
+        // Reproduce the exact QA read-then-write DEFERRED upgrade deadlock:
+        // External connection holds a write transaction briefly while `upsert_scanned_tracks_batch`
+        // runs `try_heal_moved_track_path` (SELECT) followed by INSERT. With `BEGIN DEFERRED`,
+        // SQLite returns `(code: 5) database is locked` immediately without waiting for busy_timeout.
+        let ext_path = db_path.clone();
+        let (locked_tx, locked_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_handle = tokio::spawn(async move {
+            let ext_opts = SqliteConnectOptions::new()
+                .filename(&ext_path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .busy_timeout(Duration::from_secs(30));
+            let mut ext_conn = SqliteConnection::connect_with(&ext_opts).await.unwrap();
+            let mut ext_tx = ext_conn.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query(
+                "INSERT INTO tracks (id, path, title, album, album_artist, artists, genres, duration, is_compilation) VALUES ('ext-1', '/music/ext.mp3', 'Ext', 'A', 'DJ', '[\"DJ\"]', '[]', 200, 0)",
+            )
+            .execute(&mut *ext_tx)
+            .await
+            .unwrap();
+            let _ = locked_tx.send(());
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            ext_tx.commit().await.unwrap();
+        });
+        locked_rx.await.unwrap();
+
+        let mut t = test_track("scan-1", "/music/scan1.mp3", "Scan 1", "DaviDJ");
+        t.partial_hash_64kb = Some("abc123hash".to_string());
+        t.file_size_bytes = Some(4_200_000);
+
+        let mut writer = state.get_lock().await;
+        writer
+            .upsert_scanned_tracks_batch(&[t], false)
+            .await
+            .expect("upsert_scanned_tracks_batch must wait on BEGIN IMMEDIATE instead of throwing SQLITE_BUSY");
+        drop(writer);
+        release_handle.await.unwrap();
+
+        state.read_pool.close().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scanner_worker_does_not_open_rogue_sqlite_writer_connection() {
+        let worker_src = include_str!("hera_dj/scanner_worker.rs");
+        assert!(
+            !worker_src.contains("SqliteConnection::connect_with"),
+            "scanner_worker.rs must route writes through DBState::get_lock() and reads through DBState::acquire_read_conn() instead of opening a second unserialized SQLite writer connection"
+        );
     }
 }

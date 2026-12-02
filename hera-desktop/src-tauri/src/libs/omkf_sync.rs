@@ -38,6 +38,10 @@ pub fn mark_folder_dirty(dir: &Path) {
     }
 }
 
+pub fn has_dirty_folders() -> bool {
+    dirty_folders_slot().lock().is_ok_and(|g| !g.is_empty())
+}
+
 pub fn hide_hera_dir_if_windows(hera_dir: &Path) {
     #[cfg(windows)]
     {
@@ -141,7 +145,9 @@ pub async fn hydrate_folder_from_omkf_zero_dsp(
     let by_name: HashMap<&str, &DiskEntrySeal> =
         entries.iter().map(|e| (e.filename.as_str(), e)).collect();
     let (mut tx, mut stats, mut inserted) = (
-        conn.begin().await.map_err(|e| e.to_string())?,
+        conn.begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?,
         Vec::new(),
         0,
     );
@@ -209,34 +215,60 @@ pub async fn flush_dirty_omkf_capsules(conn: &mut SqliteConnection) -> usize {
         .unwrap_or_default();
     let mut n = 0;
     for d in dirs {
-        if d.is_dir()
-            && let Ok(cid) = write_folder_omkf_from_db(conn, &d).await
-        {
-            crate::libs::omkf_cloud_client::spawn_background_omkf_folder_cloud_sync(
-                "DaviDJ".to_string(),
-                cid,
-                d,
-            );
-            n += 1;
+        if !d.is_dir() {
+            continue;
+        }
+        match write_folder_omkf_from_db(conn, &d).await {
+            Ok(cid) => {
+                crate::libs::omkf_cloud_client::spawn_background_omkf_folder_cloud_sync(
+                    "DaviDJ".to_string(),
+                    cid,
+                    d,
+                );
+                n += 1;
+            }
+            Err(err) => {
+                crate::libs::diagnostics::record_error(
+                    "ERROR",
+                    "omkf_sync",
+                    "write_folder_omkf_from_db",
+                    format!("OMKF flush failed for {}: {err}", d.display()),
+                    None,
+                    None,
+                    false,
+                );
+            }
         }
     }
     n
 }
 
 pub async fn assign_crate_ids_and_mark_dirty(conn: &mut SqliteConnection, tracks: &[Track]) {
-    let mut dirs = HashSet::new();
+    if tracks.is_empty() {
+        return;
+    }
+    let mut folder_cids: HashMap<PathBuf, String> = HashMap::new();
+    let mut updates: Vec<(String, &str)> = Vec::with_capacity(tracks.len());
     for t in tracks {
         if let Some(p) = Path::new(&t.path).parent() {
-            let cid = compute_folder_crate_id(p);
-            let _ = sqlx::query("UPDATE tracks SET crate_id = ? WHERE id = ?")
-                .bind(cid)
-                .bind(&t.id)
-                .execute(&mut *conn)
-                .await;
-            dirs.insert(p.to_path_buf());
+            let cid = folder_cids
+                .entry(p.to_path_buf())
+                .or_insert_with(|| compute_folder_crate_id(p))
+                .clone();
+            updates.push((cid, &t.id));
         }
     }
-    for d in dirs {
+    if let Ok(mut tx) = conn.begin_with("BEGIN IMMEDIATE").await {
+        for (cid, tid) in updates {
+            let _ = sqlx::query("UPDATE tracks SET crate_id = ? WHERE id = ?")
+                .bind(cid)
+                .bind(tid)
+                .execute(&mut *tx)
+                .await;
+        }
+        let _ = tx.commit().await;
+    }
+    for d in folder_cids.into_keys() {
         mark_folder_dirty(&d);
     }
 }

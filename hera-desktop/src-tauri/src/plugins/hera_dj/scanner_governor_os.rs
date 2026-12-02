@@ -287,3 +287,59 @@ pub(super) fn execute_isolated_worker_job(
         }
     }
 }
+
+fn log_worker_err(op: &str, err: &(impl std::fmt::Display + std::fmt::Debug), bt: bool) {
+    crate::libs::diagnostics::record_error(
+        "ERROR",
+        "scanner_worker",
+        op,
+        err.to_string(),
+        Some(format!("{err:#?}")),
+        None,
+        bt,
+    );
+}
+
+pub async fn persist_scanner_db_batch(
+    db_state: &crate::plugins::db::DBState,
+    corrupt_issues: &[(String, String, String)],
+    short_sfx_ids: &[String],
+    updates_to_apply: &[ScannerRowUpdate],
+) {
+    if corrupt_issues.is_empty() && short_sfx_ids.is_empty() && updates_to_apply.is_empty() {
+        return;
+    }
+    let mut db = db_state.get_lock().await;
+    for (tid, bp, d) in corrupt_issues {
+        if let Err(e) = crate::libs::db_scanner_queries::record_doctor_issue(
+            &mut db.connection,
+            tid,
+            bp,
+            "CORRUPT_FILE",
+            "error",
+            d,
+        )
+        .await
+        {
+            log_worker_err("record_doctor_issue", &e, false);
+        }
+    }
+    if !short_sfx_ids.is_empty()
+        && let Err(e) = crate::libs::db_scanner_queries::delete_short_sfx_tracks(
+            &mut db.connection,
+            short_sfx_ids,
+        )
+        .await
+    {
+        log_worker_err("delete_short_sfx_tracks", &e, false);
+    }
+    if !updates_to_apply.is_empty()
+        && let Err(e) = crate::libs::db_scanner_queries::apply_scanner_batch_updates(
+            &mut db.connection,
+            updates_to_apply,
+        )
+        .await
+    {
+        log_worker_err("apply_scanner_batch_updates", &e, true);
+    }
+}

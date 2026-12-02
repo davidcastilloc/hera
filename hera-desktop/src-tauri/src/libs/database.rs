@@ -270,7 +270,7 @@ impl DB {
      */
     pub async fn insert_tracks(&mut self, tracks: Vec<Track>) -> AnyResult<()> {
         for chunk in tracks.chunks(1000) {
-            let mut tx = self.connection.begin().await?;
+            let mut tx = self.connection.begin_with("BEGIN IMMEDIATE").await?;
 
             for track in chunk {
                 sqlx::query(
@@ -330,7 +330,7 @@ impl DB {
         if tracks.is_empty() {
             return Ok(());
         }
-        let mut tx = self.connection.begin().await?;
+        let mut tx = self.connection.begin_with("BEGIN IMMEDIATE").await?;
         for track in tracks {
             let healed_id = if let (Some(hash), Some(size)) =
                 (track.partial_hash_64kb.as_deref(), track.file_size_bytes)
@@ -423,7 +423,7 @@ impl DB {
      */
     #[allow(dead_code)]
     pub async fn update_tracks(&mut self, tracks: Vec<Track>) -> AnyResult<()> {
-        let mut tx = self.connection.begin().await?;
+        let mut tx = self.connection.begin_with("BEGIN IMMEDIATE").await?;
 
         for track in tracks {
             sqlx::query(

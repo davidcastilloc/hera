@@ -5,10 +5,12 @@
 import { Trans, useLingui } from '@lingui/react/macro';
 import { type ErrorComponentProps, useLocation } from '@tanstack/react-router';
 import * as logger from '@tauri-apps/plugin-log';
+import { useEffect } from 'react';
 
 import ExternalLink from '../elements/ExternalLink';
 import Link from '../elements/Link';
 import * as ViewMessage from '../elements/ViewMessage';
+import { formatDiagnosticErrorPayload } from '../lib/utils';
 
 export function ErrorView(props: ErrorComponentProps) {
   const error = props.error;
@@ -22,7 +24,11 @@ export function ErrorView(props: ErrorComponentProps) {
     errorMessage = 'Unknown error';
   }
 
-  logger.error(errorMessage);
+  useEffect(() => {
+    logger
+      .error(formatDiagnosticErrorPayload(error, 'RouterErrorView'))
+      .catch(() => console.error(error));
+  }, [error]);
 
   return (
     <ViewMessage.Notice>

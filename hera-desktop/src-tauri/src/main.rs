@@ -9,7 +9,7 @@ use log::{LevelFilter, info};
 use plugins::config::get_storage_dir;
 use std::env;
 use tauri_plugin_log::fern::colors::ColoredLevelConfig;
-use tauri_plugin_log::{Target, TargetKind};
+use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use tauri_plugin_prevent_default::Flags;
 use tauri_plugin_window_state::StateFlags;
 
@@ -17,6 +17,8 @@ use tauri_plugin_window_state::StateFlags;
  * The beast
  */
 fn main() {
+    libs::diagnostics::install_panic_hook();
+
     let config = match init() {
         Ok(config) => {
             println!("[init] Initialization successful");
@@ -49,16 +51,31 @@ fn main() {
                         path: get_storage_dir(),
                         file_name: Some("hera".into()),
                     }),
+                    Target::new(TargetKind::Dispatch(
+                        libs::diagnostics::create_log_dispatch(),
+                    )),
                 ])
                 .level(LevelFilter::Info)
-                // Prevent noisy logs from logging
+                // Prevent noisy audio demuxer/tag logs from flooding hera.log
                 .level_for("lofty", LevelFilter::Error)
                 .level_for("symphonia_bundle_mp3", LevelFilter::Error)
                 .level_for("symphonia_format_isomp4", LevelFilter::Error)
+                .level_for("symphonia_format_ogg", LevelFilter::Error)
+                .level_for("symphonia_format_mkv", LevelFilter::Error)
+                .level_for("symphonia_format_riff", LevelFilter::Error)
+                .level_for("symphonia_format_caf", LevelFilter::Error)
+                .level_for("symphonia_codec_vorbis", LevelFilter::Error)
+                .level_for("symphonia_codec_aac", LevelFilter::Error)
+                .level_for("symphonia_codec_pcm", LevelFilter::Error)
+                .level_for("symphonia_codec_flac", LevelFilter::Error)
+                .level_for("symphonia_codec_alac", LevelFilter::Error)
+                .level_for("symphonia_metadata", LevelFilter::Error)
                 .level_for("symphonia_core", LevelFilter::Error)
                 .level_for("sqlx::query", LevelFilter::Error)
                 .with_colors(ColoredLevelConfig::default())
-                .max_file_size(50_000)
+                .rotation_strategy(RotationStrategy::KeepSome(5))
+                .timezone_strategy(TimezoneStrategy::UseLocal)
+                .max_file_size(5_000_000)
                 .build(),
         )
         // Ensure a single instance of the app is running, if needed, play opened files

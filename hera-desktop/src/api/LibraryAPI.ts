@@ -106,7 +106,7 @@ async function scan(refresh = false): Promise<void> {
       });
     }
   } catch (err) {
-    logAndNotifyError(err);
+    logAndNotifyError(err, 'LibraryAPI.scan');
   } finally {
     useLibraryStore.setState({
       refreshing: false,
