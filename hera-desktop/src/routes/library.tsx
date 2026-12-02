@@ -1,5 +1,9 @@
 import * as stylex from '@stylexjs/stylex';
-import { useQuery, useSuspenseQuery } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  useQuery,
+  useSuspenseQuery,
+} from '@tanstack/react-query';
 import { createFileRoute } from '@tanstack/react-router';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
@@ -97,6 +101,7 @@ function ViewLibrary() {
         ? readFolderCrate(selectedCrateId)
         : Promise.resolve(null),
     enabled: Boolean(selectedCrateId) && !isGlobalSearch,
+    placeholderData: keepPreviousData,
     staleTime: 15_000,
   });
 

@@ -252,11 +252,15 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
                 cancelled || (sched.pending_count() == 0 && sched.active_count() == 0);
             if omkf_batcher.should_flush(now, force_flush) {
                 let items = omkf_batcher.take_batch(now);
-                let cids = upsert_scanner_outcomes_to_omkf(global_omkf_catalog(), &items);
+                let cids = tauri::async_runtime::spawn_blocking(move || {
+                    upsert_scanner_outcomes_to_omkf(global_omkf_catalog(), &items)
+                })
+                .await
+                .unwrap_or_default();
                 if !cids.is_empty() {
                     let _ = app_handle.emit(
                         "hera:omkf-folder-updated",
-                        serde_json::json!({ "crate_ids": cids }),
+                        serde_json::json!({ "crate_ids": cids, "source": "scanner" }),
                     );
                 }
             }

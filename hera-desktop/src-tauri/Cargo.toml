@@ -41,7 +41,13 @@ tauri-plugin-window-state = "2.4.1"
 
 # non-Tauri dependencies
 anyhow = "1.0.102"
-axum = { workspace = true, features = ["tokio", "http1", "json", "query", "matched-path"] }
+axum = { workspace = true, features = [
+  "tokio",
+  "http1",
+  "json",
+  "query",
+  "matched-path",
+] }
 base64 = "0.22.1"
 dirs = "6.0.0"
 home-config = { version = "0.7.0", features = ["toml"] }
@@ -58,11 +64,22 @@ serde.workspace = true
 serde_json.workspace = true
 sqlx = { version = "0.8.6", features = ["sqlite", "runtime-tokio", "macros"] }
 strum.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "process"] }
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "net",
+  "sync",
+  "time",
+  "io-util",
+  "fs",
+  "process",
+] }
 tokio-util = { version = "0.7.18", features = ["io"] }
 thiserror.workspace = true
 ts-rs.workspace = true
 uuid = { version = "1.23.1", features = ["v3", "v4", "fast-rng"] }
 walkdir = "2.5.0"
 hera-ipc = { path = "../src-ipc" }
-hera-node-rs = { path = "../../hera-rs", default-features = false, features = ["audio-device"] }
+hera-node-rs = { path = "../../hera-rs", default-features = false, features = [
+  "audio-device",
+] }

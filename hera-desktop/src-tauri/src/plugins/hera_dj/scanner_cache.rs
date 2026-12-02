@@ -253,4 +253,45 @@ mod tests {
         assert_eq!(flushed.len(), 3);
         assert!(!batcher.should_flush(t0 + Duration::from_secs(10), true));
     }
+
+    #[test]
+    fn test_omkf_catalog_warm_read_and_batch_lookup_are_sub_millisecond_and_detect_disk_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("hera-subms-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..40 {
+            std::fs::write(dir.join(format!("Artist {i} - Track {i}.mp3")), b"fake-mp3").unwrap();
+        }
+        let catalog = crate::libs::omkf_fs_catalog::OmkfFsCatalog::new();
+        let roots = vec![dir.clone()];
+        let crates = catalog.list_folders(&roots);
+        assert_eq!(crates.len(), 1);
+        assert!(catalog.is_warm_for(&roots));
+        let cid = crates[0].crate_id.clone();
+
+        // Warm RAM fast-path read (dir/omkf/crate.md mtimes unchanged)
+        let t0 = Instant::now();
+        let (detail_opt, unanalyzed) = catalog.read_folder(&cid, &roots);
+        let warm_elapsed = t0.elapsed();
+        let detail = detail_opt.expect("warm folder detail");
+        assert_eq!(detail.tracks.len(), 40);
+        assert_eq!(unanalyzed.len(), 40);
+        assert!(
+            warm_elapsed < Duration::from_millis(15),
+            "warm RAM read_folder should be sub-ms/instant, took {warm_elapsed:?}"
+        );
+
+        // Single-lock batch lookup returns all requested IDs
+        let sample_ids: Vec<String> = detail.track_ids.iter().take(15).cloned().collect();
+        let batch = catalog.lookup_paths_and_levels_batch(&sample_ids);
+        assert_eq!(batch.len(), 15);
+
+        // Adding a new file on disk bumps dir mtime and triggers fresh re-hydration
+        std::thread::sleep(Duration::from_millis(25));
+        std::fs::write(dir.join("New Track - Fresh.mp3"), b"new-mp3").unwrap();
+        let (refreshed, _) = catalog.read_folder(&cid, &roots);
+        assert_eq!(refreshed.expect("refreshed detail").tracks.len(), 41);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -29,6 +29,7 @@ import useLibraryStore from '../lib/store';
 
 export interface OmkfFolderUpdatedPayload {
   crate_ids?: string[];
+  source?: string;
 }
 
 /**
@@ -280,10 +281,31 @@ function LibraryEvents() {
     const p3 = listen<OmkfFolderUpdatedPayload>(
       'hera:omkf-folder-updated',
       ({ payload }) => {
+        const crateIds = payload?.crate_ids;
+        const isScannerFlush = payload?.source === 'scanner';
+        if (isScannerFlush && Array.isArray(crateIds) && crateIds.length > 0) {
+          let needsCratesRefresh = false;
+          for (const cid of crateIds) {
+            const cachedDetail =
+              queryClient.getQueryData<HydratedFolderCrate | null>([
+                'omkf-folder-crate-detail',
+                cid,
+              ]);
+            if (!cachedDetail) {
+              // Background folder not currently cached in memory — refresh sidebar summary only
+              needsCratesRefresh = true;
+            }
+          }
+          if (needsCratesRefresh) {
+            void queryClient.invalidateQueries({
+              queryKey: ['omkf-folder-crates'],
+            });
+          }
+          return;
+        }
         void queryClient.invalidateQueries({
           queryKey: ['omkf-folder-crates'],
         });
-        const crateIds = payload?.crate_ids;
         if (Array.isArray(crateIds) && crateIds.length > 0) {
           for (const cid of crateIds) {
             void queryClient.invalidateQueries({

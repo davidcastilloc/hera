@@ -33,40 +33,42 @@ pub fn global_scheduler() -> &'static Arc<ScanScheduler> {
 }
 
 #[tauri::command]
-pub fn scanner_boost_viewport(track_ids: Vec<String>) -> usize {
-    if super::workability::is_scan_cancelled() {
+pub async fn scanner_boost_viewport(track_ids: Vec<String>) -> usize {
+    if super::workability::is_scan_cancelled() || track_ids.is_empty() {
         return 0;
     }
     let sched = global_scheduler();
     let catalog = crate::libs::omkf_fs_catalog::global_omkf_catalog();
     let cache = super::scanner_cache::global_track_cache();
-    let mut to_seed = Vec::new();
-    let mut to_boost = Vec::with_capacity(track_ids.len());
-    for id in track_ids {
-        if let Some((p, lvl, dur)) = catalog.lookup_path_and_level(&id) {
-            if lvl != 0 {
-                continue;
-            }
-            to_seed.push((id.clone(), p, lvl, dur));
+    let resolved = catalog.lookup_paths_and_levels_batch(&track_ids);
+    let mut skip_ids = HashSet::new();
+    let mut to_seed = Vec::with_capacity(resolved.len());
+    for (id, p, lvl, dur) in resolved {
+        if lvl != 0 {
+            skip_ids.insert(id);
+        } else {
+            to_seed.push((id, p, lvl, dur));
         }
-        to_boost.push(id);
     }
     super::scanner_cache::seed_cache_entries(cache, &to_seed);
-    let boosted = to_boost.len();
-    for id in to_boost {
-        sched.enqueue_or_promote(id, ScanPriority::P1Viewport);
+    let mut boosted = 0_usize;
+    for id in track_ids {
+        if !skip_ids.contains(&id) {
+            sched.enqueue_or_promote(id, ScanPriority::P1Viewport);
+            boosted += 1;
+        }
     }
     boosted
 }
 
 #[tauri::command]
-pub fn scanner_prewarm_track(track_id: String) -> usize {
+pub async fn scanner_prewarm_track(track_id: String) -> usize {
     global_scheduler().enqueue_or_promote(track_id, ScanPriority::P0Immediate);
     1
 }
 
 #[tauri::command]
-pub fn scanner_notify_deck_track(track_id: String, camelot_neighbors: Vec<String>) -> usize {
+pub async fn scanner_notify_deck_track(track_id: String, camelot_neighbors: Vec<String>) -> usize {
     let sched = global_scheduler();
     sched.enqueue_or_promote(track_id, ScanPriority::P0Immediate);
     for neighbor in &camelot_neighbors {
@@ -76,7 +78,7 @@ pub fn scanner_notify_deck_track(track_id: String, camelot_neighbors: Vec<String
 }
 
 #[tauri::command]
-pub fn scanner_set_deck_playing(playing: bool) -> usize {
+pub async fn scanner_set_deck_playing(playing: bool) -> usize {
     global_scheduler().set_deck_playing(playing);
     global_scheduler().governor.effective_workers()
 }
@@ -128,7 +130,7 @@ pub async fn scanner_get_telemetry(
 
 #[allow(dead_code)]
 #[tauri::command]
-pub fn scanner_cancel_scan() -> bool {
+pub async fn scanner_cancel_scan() -> bool {
     super::workability::cancel_scan_flag();
     crate::libs::scanner_telemetry::clear_fs_discovered_queue();
     let _ = global_scheduler().cancel_and_drain_all();
@@ -147,7 +149,7 @@ pub async fn scanner_discover_workable_roots() -> Result<Vec<DiscoveredMusicRoot
 
 #[allow(dead_code)]
 #[tauri::command]
-pub fn scanner_set_external_booth_mode(enabled: bool) -> bool {
+pub async fn scanner_set_external_booth_mode(enabled: bool) -> bool {
     global_scheduler().governor.set_external_booth_mode(enabled);
     enabled
 }

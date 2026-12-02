@@ -18,6 +18,24 @@ use super::track::HotCuePin;
 
 pub(crate) use super::omkf_fs_organize::{deduplicate_roots, norm_cmp_key};
 
+fn path_mtime_ns(p: &Path) -> i64 {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos() as i64)
+}
+
+/// Fast 3-`stat` freshness fingerprint `(dir_mtime, tracks_omkf_mtime, crate_md_mtime)`.
+pub(crate) fn dir_omkf_stamp(dir: &Path) -> (i64, i64, i64) {
+    let hera = dir.join(".hera");
+    (
+        path_mtime_ns(dir),
+        path_mtime_ns(&hera.join("tracks.omkf")),
+        path_mtime_ns(&hera.join("crate.md")),
+    )
+}
+
 pub(crate) fn parse_filename_dj_hints(stem: &str) -> (String, String, Option<f64>, Option<String>) {
     let (mut bpm_hint, mut cam_hint) = (None, None);
     let parse_bpm = |s: &str| s.parse::<f64>().ok().filter(|b| (45.0..=220.0).contains(b));

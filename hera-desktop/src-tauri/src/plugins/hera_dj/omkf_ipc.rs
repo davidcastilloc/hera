@@ -166,7 +166,13 @@ pub async fn omkf_list_folder_crates(
 ) -> Result<Vec<FolderCrateSummary>, String> {
     let roots = config.get().map(|c| c.library_folders).unwrap_or_default();
     if !roots.is_empty() {
-        return Ok(global_omkf_catalog().list_folders(&roots));
+        let catalog = global_omkf_catalog();
+        if catalog.is_warm_for(&roots) {
+            return Ok(catalog.list_folders(&roots));
+        }
+        return tauri::async_runtime::spawn_blocking(move || catalog.list_folders(&roots))
+            .await
+            .map_err(|e| format!("omkf_list_folder_crates join error: {e}"));
     }
     {
         let mut conn = db_state
@@ -198,7 +204,16 @@ pub async fn omkf_read_folder_crate(
 ) -> Result<Option<FolderCrateDetail>, String> {
     let roots = config.get().map(|c| c.library_folders).unwrap_or_default();
     if !roots.is_empty() {
-        let (detail, unanalyzed) = global_omkf_catalog().read_folder(&crate_id, &roots);
+        let catalog = global_omkf_catalog();
+        let is_mem_query =
+            crate_id.starts_with("__search__:") || crate_id.starts_with("__harmonic__:");
+        let (detail, unanalyzed) = if is_mem_query && catalog.is_warm_for(&roots) {
+            catalog.read_folder(&crate_id, &roots)
+        } else {
+            tauri::async_runtime::spawn_blocking(move || catalog.read_folder(&crate_id, &roots))
+                .await
+                .map_err(|e| format!("omkf_read_folder_crate join error: {e}"))?
+        };
         if !unanalyzed.is_empty() && !super::workability::is_scan_cancelled() {
             super::scanner_worker::enqueue_fs_discovered_tracks(unanalyzed);
         }

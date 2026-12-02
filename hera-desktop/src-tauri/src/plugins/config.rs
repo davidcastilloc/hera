@@ -151,9 +151,12 @@ impl ConfigManager {
 
     pub fn update(&self, config: Config) -> AnyResult<()> {
         let mut writer = self.data.write().map_err(config_err)?;
+        let folders_changed = writer.library_folders != config.library_folders;
         *writer = config;
         std::mem::drop(writer);
-        crate::libs::omkf_fs_catalog::global_omkf_catalog().mark_stale();
+        if folders_changed {
+            crate::libs::omkf_fs_catalog::global_omkf_catalog().mark_stale();
+        }
         self.save()
     }
 
@@ -197,13 +200,13 @@ pub fn get_storage_dir() -> PathBuf {
 }
 
 #[tauri::command]
-pub fn get_config(config_manager: State<ConfigManager>) -> AnyResult<Config> {
+pub async fn get_config(config_manager: State<'_, ConfigManager>) -> AnyResult<Config> {
     config_manager.get()
 }
 
 #[tauri::command]
-pub fn set_config(config_manager: State<ConfigManager>, config: Config) -> AnyResult<()> {
-    config_manager.update(config)
+pub async fn set_config(config_manager: State<'_, ConfigManager>, config: Config) -> AnyResult<()> {
+    tokio::task::block_in_place(|| config_manager.update(config))
 }
 
 pub fn init<R: Runtime>(config: ConfigManager) -> TauriPlugin<R> {
