@@ -23,6 +23,10 @@ use crate::libs::omkf_fs_organize::upsert_scanner_outcomes_to_omkf;
 use crate::libs::omkf_sync::{
     boot_verify_folder_crates, flush_dirty_omkf_capsules, has_dirty_folders,
 };
+use crate::libs::scanner_telemetry::{
+    FsScanSessionTracker, TelemetryRateState, clear_fs_discovered_queue,
+    emit_combined_scanner_telemetry,
+};
 use crate::plugins::db::DBState;
 
 static DAEMON_STARTED: AtomicBool = AtomicBool::new(false);
@@ -80,6 +84,7 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
         let cache: TrackCache = Arc::new(Mutex::new(HashMap::new()));
         let limiter = Arc::new(ProcessLimiter::new(2));
         let sched = super::scanner_v3::global_scheduler().clone();
+        let mut session_tracker = FsScanSessionTracker::default();
 
         if let Ok(mut rconn) = db_state.acquire_read_conn().await {
             let q = "SELECT id, path, scan_level, duration FROM tracks LIMIT 50000";
@@ -90,6 +95,7 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
                 let mut g = cache.lock().unwrap();
                 let mut seeded = Vec::new();
                 for (id, path, lvl, dur) in rows {
+                    session_tracker.mark_db_seeded(id.clone());
                     if lvl != 0 {
                         seeded.push((id.clone(), lvl.clamp(-1, 2) as i8));
                     }
@@ -139,10 +145,9 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
         }
 
         let mut interval = tokio::time::interval(Duration::from_millis(200));
-        let (mut last_calc_time, mut last_omkf_emit) =
-            (Instant::now(), Instant::now() - Duration::from_secs(2));
-        let (mut last_completed_count, mut ema_tps, mut was_idle, mut tick_count) =
-            (0_usize, 0.0_f64, false, 0_u64);
+        let mut last_omkf_emit = Instant::now() - Duration::from_secs(2);
+        let mut rate_state = TelemetryRateState::default();
+        let mut tick_count = 0_u64;
         let mut pending_omkf_crates: HashSet<String> = HashSet::new();
 
         loop {
@@ -158,23 +163,35 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
                 let _ = flush_dirty_omkf_capsules(&mut db.connection).await;
             }
             tick_count = tick_count.wrapping_add(1);
-            if super::workability::is_scan_cancelled() && sched.pending_count() > 0 {
-                let _ = sched.cancel_and_drain_background();
+
+            let cancelled = super::workability::is_scan_cancelled();
+            if cancelled {
+                if sched.pending_count() > 0 {
+                    let _ = sched.cancel_and_drain_background();
+                }
+                clear_fs_discovered_queue();
+                session_tracker.clear_pending_on_cancel();
             }
             if deck_playing {
                 continue;
             }
 
-            let fs_items = drain_fs_discovered_tracks();
-            if !fs_items.is_empty() {
-                let g = cache.lock().unwrap();
-                let fresh: Vec<_> = fs_items
-                    .into_iter()
-                    .filter(|(id, _)| g.get(id).map_or(0, |e| e.1) == 0)
-                    .map(|(id, p)| (id, p, 0))
-                    .collect();
-                drop(g);
-                enqueue_cached(&cache, &sched, fresh, ScanPriority::P2FastBackground);
+            if !cancelled {
+                let fs_items = drain_fs_discovered_tracks();
+                if !fs_items.is_empty() {
+                    let g = cache.lock().unwrap();
+                    let fresh: Vec<_> = fs_items
+                        .into_iter()
+                        .filter(|(id, _)| g.get(id).map_or(0, |e| e.1) < 2)
+                        .map(|(id, p)| {
+                            let lvl = g.get(&id).map_or(0, |e| e.1);
+                            session_tracker.record_fs_discovered(&id, lvl as i8);
+                            (id, p, lvl)
+                        })
+                        .collect();
+                    drop(g);
+                    enqueue_cached(&cache, &sched, fresh, ScanPriority::P2FastBackground);
+                }
             }
 
             let mut batch = Vec::new();
@@ -200,7 +217,8 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
                     if let Some(p) = cache.lock().unwrap().get(&u.track_id).map(|e| e.0.clone()) {
                         fs_capsule_batch.push((p, u.clone(), outcome.hot_cues.clone()));
                     }
-                    if u.scan_level == 1 && !sched.governor.is_throttled_booth_mode() {
+                    if u.scan_level == 1 && !cancelled && !sched.governor.is_throttled_booth_mode()
+                    {
                         promote_full_ids.push(u.track_id.clone());
                     }
                     patches_to_emit.push(make_scanner_row_patch_json(&u, &outcome.hot_cues));
@@ -217,6 +235,7 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
             .await;
 
             if !short_sfx_ids.is_empty() {
+                session_tracker.remove_ids(&short_sfx_ids);
                 cache
                     .lock()
                     .unwrap()
@@ -227,6 +246,7 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
             if !updates_to_apply.is_empty() {
                 let mut g = cache.lock().unwrap();
                 for u in &updates_to_apply {
+                    session_tracker.update_level(&u.track_id, u.scan_level.clamp(-1, 2) as i8);
                     if u.scan_level < 0 {
                         g.remove(&u.track_id);
                     } else if let Some(entry) = g.get_mut(&u.track_id) {
@@ -289,10 +309,13 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
             }
 
             if sched.pending_count() < 64
-                && !super::workability::is_scan_cancelled()
+                && !cancelled
                 && let Ok(pending_fast) = load_pending_scanner_jobs(&mut rconn, 256).await
             {
                 if !pending_fast.is_empty() {
+                    for (id, _, _) in &pending_fast {
+                        session_tracker.mark_db_seeded(id.clone());
+                    }
                     enqueue_cached(&cache, &sched, pending_fast, ScanPriority::P2FastBackground);
                 } else if !sched.governor.is_throttled_booth_mode()
                     && let Ok(pending_full) = load_pending_full_pass_jobs(&mut rconn, 64).await
@@ -302,46 +325,24 @@ pub fn spawn_scanner_daemon<R: Runtime>(app_handle: AppHandle<R>) {
                 }
             }
 
-            if let Ok((total, fast_done, full_done)) = count_scanner_levels(&mut rconn).await {
-                let is_busy = (fast_done < total || full_done < total || sched.pending_count() > 0)
-                    && !super::workability::is_scan_cancelled();
+            if let Ok((db_total, db_fast, db_full)) = count_scanner_levels(&mut rconn).await {
+                let counts = session_tracker.combine(
+                    db_total,
+                    db_fast,
+                    db_full,
+                    sched.pending_count(),
+                    sched.active_count(),
+                    cancelled,
+                );
                 let updates_flushed = !updates_to_apply.is_empty() || !short_sfx_ids.is_empty();
-                if is_busy || updates_flushed || !was_idle {
-                    let elapsed_sec = last_calc_time.elapsed().as_secs_f64();
-                    let completed_now = fast_done + full_done;
-                    if elapsed_sec >= 1.0 {
-                        let inst = (completed_now.saturating_sub(last_completed_count) as f64)
-                            / elapsed_sec;
-                        ema_tps = if ema_tps == 0.0 {
-                            inst
-                        } else {
-                            0.7 * ema_tps + 0.3 * inst
-                        };
-                        last_completed_count = completed_now;
-                        last_calc_time = Instant::now();
-                    }
-                    let rem = total.saturating_sub(fast_done) + total.saturating_sub(full_done);
-                    let eta = if ema_tps > 0.1 {
-                        (rem as f64 / ema_tps).round() as u64
-                    } else {
-                        0
-                    };
-                    let ev = serde_json::json!({
-                        "phase": if is_busy { "analyzing" } else { "idle" },
-                        "fastDone": fast_done, "fullDone": full_done, "total": total,
-                        "tracksPerSec": (ema_tps * 10.0).round() / 10.0, "etaSec": eta,
-                        "governorActive": sched.governor.is_throttled_booth_mode(),
-                    });
-                    let _ = app_handle.emit("hera:scanner-telemetry", ev);
-                    crate::libs::tray::update_tray_scanner_status(
-                        &app_handle,
-                        fast_done,
-                        full_done,
-                        total,
-                        is_busy,
-                    );
-                    was_idle = !is_busy && !updates_flushed;
-                }
+                emit_combined_scanner_telemetry(
+                    &app_handle,
+                    counts,
+                    updates_flushed,
+                    sched.governor.is_throttled_booth_mode(),
+                    sched.governor.is_external_booth_mode(),
+                    &mut rate_state,
+                );
             }
         }
     });

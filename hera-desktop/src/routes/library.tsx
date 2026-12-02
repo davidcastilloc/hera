@@ -185,6 +185,7 @@ function ViewLibrary() {
         crateName={
           selectedCrate ? selectedCrate.display_name : 'Hera_Active_Set'
         }
+        activeCrateId={selectedCrateId}
         mixesFilter={mixesFilter}
         onMixesFilterChange={setMixesFilter}
       />

@@ -9,7 +9,11 @@ import {
   exportCrateToDjSoftware,
   type DjExportFormat,
 } from '../lib/bridge-hera';
-import { cancelBackgroundScan, useScannerStore } from '../lib/scanner-v3';
+import {
+  cancelBackgroundScan,
+  type TrackWithScanMeta,
+  useScannerStore,
+} from '../lib/scanner-v3';
 import useLibraryStore from '../lib/store';
 import Icon from './Icon';
 import PreGigAuditPopover from './PreGigAuditPopover';
@@ -20,6 +24,7 @@ type Props = {
   tracksOverride?: Track[];
   tracks?: Track[];
   crateName?: string;
+  activeCrateId?: string | null;
   mixesFilter?: 'all' | 'under10m' | 'over10m';
   onMixesFilterChange?: (filter: 'all' | 'under10m' | 'over10m') => void;
 };
@@ -36,6 +41,7 @@ export default function HeraDjToolbar({
   tracksOverride,
   tracks: tracksProp,
   crateName = 'Hera_Booth_Crate',
+  activeCrateId = null,
   mixesFilter = 'under10m',
   onMixesFilterChange,
 }: Props) {
@@ -51,14 +57,15 @@ export default function HeraDjToolbar({
     'spine' | 'export' | 'cancel' | null
   >(null);
   const refreshing = useLibraryStore((state) => state.refreshing);
-  const {
-    total: scannerTotal,
-    fastDone,
-    sonicTwins,
-    setSonicTwins,
-  } = useScannerStore();
-  const isScanActive =
-    refreshing || (scannerTotal > 0 && fastDone < scannerTotal);
+  const { sonicTwins, setSonicTwins } = useScannerStore();
+  const isScanActive = refreshing;
+  const unanalyzedTrackIds = useMemo(
+    () =>
+      tracks
+        .filter((t) => ((t as TrackWithScanMeta).scan_level ?? 0) < 2)
+        .map((t) => t.id),
+    [tracks],
+  );
   const doneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -146,7 +153,10 @@ export default function HeraDjToolbar({
       <div {...stylex.props(styles.leftMeta)}>
         <h1 {...stylex.props(styles.crateTitle)}>{title}</h1>
         <span {...stylex.props(styles.budgetPill)}>{trackCountLabel}</span>
-        <ScannerStatusPill />
+        <ScannerStatusPill
+          activeCrateId={activeCrateId}
+          unanalyzedTrackIds={unanalyzedTrackIds}
+        />
         {sonicTwins ? (
           <button
             type="button"

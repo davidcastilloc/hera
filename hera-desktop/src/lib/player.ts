@@ -378,7 +378,10 @@ class Player extends EventEmitter<PlayerEvents> {
     this.queueOrigin = queueOrigin;
 
     const track = queue[queueCursor];
-    const ok = await this.setTrack(track);
+    const ok = await this.setTrack(track).catch((err) => {
+      logAndNotifyError(err, 'No se pudo cargar la pista');
+      return false;
+    });
     if (!ok) return;
     await this.play().catch(logAndNotifyError);
   }
@@ -393,9 +396,12 @@ class Player extends EventEmitter<PlayerEvents> {
     }
 
     this.queueCursor = index;
-    const ok = await this.setTrack(track);
+    const ok = await this.setTrack(track).catch((err) => {
+      logAndNotifyError(err, 'No se pudo cargar la pista');
+      return false;
+    });
     if (!ok) return;
-    await this.play();
+    await this.play().catch(logAndNotifyError);
   }
 
   /**

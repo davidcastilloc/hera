@@ -72,7 +72,9 @@ pub async fn scanner_promote_crate_full(
     crate_id: Option<String>,
     track_ids: Option<Vec<String>>,
 ) -> Result<usize, String> {
+    super::workability::reset_scan_flag();
     let mut ids = track_ids.unwrap_or_default();
+    let catalog = crate::libs::omkf_fs_catalog::global_omkf_catalog();
     if ids.is_empty()
         && let Some(cid) = crate_id.filter(|s| !s.is_empty())
     {
@@ -86,6 +88,18 @@ pub async fn scanner_promote_crate_full(
             .fetch_all(&mut *conn)
             .await
             .unwrap_or_default();
+    }
+    let fs_items: Vec<(String, String)> = ids
+        .iter()
+        .filter_map(|id| {
+            catalog
+                .lookup_path_and_level(id)
+                .filter(|(_, lvl, _)| *lvl >= 0 && *lvl < 2)
+                .map(|(p, _, _)| (id.clone(), p))
+        })
+        .collect();
+    if !fs_items.is_empty() {
+        crate::libs::scanner_telemetry::enqueue_fs_discovered_tracks(fs_items);
     }
     let count = ids.len();
     global_scheduler().enqueue_batch(ids, ScanPriority::P0Immediate);
@@ -118,6 +132,7 @@ pub async fn scanner_get_telemetry(
 #[tauri::command]
 pub fn scanner_cancel_scan() -> bool {
     super::workability::cancel_scan_flag();
+    crate::libs::scanner_telemetry::clear_fs_discovered_queue();
     global_scheduler().clear_background_queues();
     true
 }

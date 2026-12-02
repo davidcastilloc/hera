@@ -3,6 +3,7 @@ import { useState } from 'react';
 
 import {
   cancelBackgroundScan,
+  promoteCrateFull,
   setExternalBoothMode,
   useScannerStore,
 } from '../lib/scanner-v3';
@@ -102,6 +103,24 @@ const styles = stylex.create({
     whiteSpace: 'nowrap',
     transition: 'background-color 0.15s ease, border-color 0.15s ease',
   },
+  resumeBtn: {
+    display: 'inline-flex',
+    alignItems: 'center',
+    flexShrink: 0,
+    columnGap: 5,
+    fontSize: 11,
+    fontWeight: 600,
+    paddingBlock: 3,
+    paddingInline: 9,
+    borderRadius: 999,
+    backgroundColor: 'rgba(20, 184, 166, 0.12)',
+    borderWidth: 1,
+    borderStyle: 'solid',
+    borderColor: 'rgba(20, 184, 166, 0.34)',
+    color: '#2dd4bf',
+    cursor: 'pointer',
+    whiteSpace: 'nowrap',
+  },
 });
 
 export type ScannerPillMetrics = {
@@ -152,8 +171,11 @@ export type ScannerPillPreviewState = Partial<
 
 export function ScannerStatusPill(props?: {
   previewState?: ScannerPillPreviewState;
+  activeCrateId?: string | null;
+  unanalyzedTrackIds?: string[];
 }) {
   const [cancelling, setCancelling] = useState(false);
+  const [resuming, setResuming] = useState(false);
   const store = useScannerStore();
   const pv = props?.previewState;
   const phase = pv?.phase ?? store.phase;
@@ -168,7 +190,15 @@ export function ScannerStatusPill(props?: {
   const frozenCount =
     pv?.pendingFrozenCount ?? store.pendingFrozenPatches.length;
 
-  const isScanning = total > 0 && (fastDone < total || fullDone < total);
+  const isScanning =
+    phase !== 'idle' &&
+    total > 0 &&
+    (fastDone < total || fullDone < total || phase === 'indexing');
+  const pendingInFolder = props?.unanalyzedTrackIds?.length ?? 0;
+  const hasPendingWork =
+    !isScanning &&
+    ((total > 0 && (fastDone < total || fullDone < total)) ||
+      pendingInFolder > 0);
   const hasFrozen = frozenCount > 0;
 
   const statusText = formatScannerPillStatus({
@@ -188,11 +218,29 @@ export function ScannerStatusPill(props?: {
     setCancelling(false);
   };
 
+  const handleResumeBpm = async () => {
+    setResuming(true);
+    try {
+      useScannerStore.setState({ phase: 'analyzing' });
+      await promoteCrateFull(
+        props?.activeCrateId ?? '',
+        props?.unanalyzedTrackIds && props.unanalyzedTrackIds.length > 0
+          ? props.unanalyzedTrackIds
+          : undefined,
+      );
+    } finally {
+      setResuming(false);
+    }
+  };
+
   return (
     <div {...stylex.props(styles.container)}>
       {isScanning && (
         <>
-          <span {...stylex.props(styles.pill)}>
+          <span
+            {...stylex.props(styles.pill)}
+            title="Analizando BPM, llave Camelot y 4 Hot Cues en segundo plano"
+          >
             <span {...stylex.props(styles.pulseDot)} />
             {statusText}
           </span>
@@ -206,6 +254,17 @@ export function ScannerStatusPill(props?: {
             {cancelling ? 'Cancelando…' : 'Cancelar'}
           </button>
         </>
+      )}
+      {hasPendingWork && (
+        <button
+          type="button"
+          disabled={resuming}
+          onClick={() => void handleResumeBpm()}
+          title="Analizar BPM, tono Camelot y 4 Hot Cues de las pistas pendientes"
+          {...stylex.props(styles.resumeBtn)}
+        >
+          {resuming ? 'Iniciando…' : '▶ Analizar BPM'}
+        </button>
       )}
       <button
         type="button"

@@ -181,6 +181,44 @@ describe('PreGigAuditPopover, ScannerStatusPill & Track/Transition badges', () =
     expect(useScannerStore.getState().externalBoothMode).toBe(true);
   });
 
+  it('ScannerStatusPill hides Cancelar when phase is idle and offers Analizar BPM for pending tracks', () => {
+    const idleWithPending = renderToStaticMarkup(
+      <ScannerStatusPill
+        previewState={{
+          phase: 'idle',
+          fastDone: 38,
+          fullDone: 0,
+          total: 38,
+          tracksPerSec: 0,
+          etaSec: 0,
+          governorActive: false,
+          externalBoothMode: false,
+          pendingFrozenCount: 0,
+        }}
+      />,
+    );
+    expect(idleWithPending).not.toContain('Cancelar');
+    expect(idleWithPending).toContain('Analizar BPM');
+
+    const idleComplete = renderToStaticMarkup(
+      <ScannerStatusPill
+        previewState={{
+          phase: 'idle',
+          fastDone: 38,
+          fullDone: 38,
+          total: 38,
+          tracksPerSec: 0,
+          etaSec: 0,
+          governorActive: false,
+          externalBoothMode: false,
+          pendingFrozenCount: 0,
+        }}
+      />,
+    );
+    expect(idleComplete).not.toContain('Cancelar');
+    expect(idleComplete).not.toContain('Analizar BPM');
+  });
+
   it('TrackRow & TransitionBridgeStepsCard render Vocal Clash, Glitch & Variable-BPM badges', () => {
     const flagged = makeBoothTrack({
       id: 'flagged-1',

@@ -28,7 +28,13 @@ pub fn should_record_live_golden_pair(dwell_secs: u64) -> bool {
     (45..=420).contains(&dwell_secs)
 }
 
+pub fn is_vdj_history_mtime_live(mtime: SystemTime, now: SystemTime, max_age: Duration) -> bool {
+    now.duration_since(mtime).is_ok_and(|age| age <= max_age)
+}
+
 fn read_latest_vdj_now_playing() -> Option<VirtualDjNowPlaying> {
+    let now = SystemTime::now();
+    let max_age = Duration::from_secs(180);
     let envs = [
         ("HERA_VDJ_HOME", "History"),
         ("USERPROFILE", "Documents/VirtualDJ/History"),
@@ -43,7 +49,9 @@ fn read_latest_vdj_now_playing() -> Option<VirtualDjNowPlaying> {
             let nm = e.file_name().to_string_lossy().to_ascii_lowercase();
             let ok = nm == "tracklist.txt" || nm.ends_with(".m3u") || nm.ends_with(".m3u8");
             let mt = ok.then(|| e.metadata().and_then(|m| m.modified()).ok());
-            mt.flatten().map(|t| (t, e.path()))
+            mt.flatten()
+                .filter(|t| is_vdj_history_mtime_live(*t, now, max_age))
+                .map(|t| (t, e.path()))
         })
         .max_by_key(|(t, _)| *t)?;
     let (artist, title) = parse_virtualdj_history_content(&std::fs::read_to_string(&best.1).ok()?)?;
@@ -306,5 +314,15 @@ mod tests {
         assert!(collect_stabilized_bounces(sl, &mut seen, t0, w).is_empty());
         assert_eq!(collect_stabilized_bounces(sl, &mut seen, t1, w), vec![wav]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_vdj_history_staleness_guard_ignores_old_history_files() {
+        let now = SystemTime::now();
+        let max_age = Duration::from_secs(180);
+        let live_mtime = now - Duration::from_secs(45);
+        let stale_mtime = now - Duration::from_secs(3 * 86_400);
+        assert!(is_vdj_history_mtime_live(live_mtime, now, max_age));
+        assert!(!is_vdj_history_mtime_live(stale_mtime, now, max_age));
     }
 }

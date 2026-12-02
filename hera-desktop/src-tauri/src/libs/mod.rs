@@ -16,6 +16,7 @@ pub mod omkf_fs_hydrate;
 pub mod omkf_fs_organize;
 pub mod omkf_fs_search;
 pub mod omkf_sync;
+pub mod scanner_telemetry;
 pub mod tray;
 pub mod utils;
 

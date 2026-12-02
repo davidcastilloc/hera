@@ -3,7 +3,6 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
 
 use lofty::file::AudioFile;
 use log::warn;
@@ -43,25 +42,9 @@ pub(super) fn detect_on_battery_power() -> bool {
     }
 }
 
-fn fs_discovered_queue() -> &'static Mutex<Vec<(String, String)>> {
-    static Q: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
-    Q.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-pub fn enqueue_fs_discovered_tracks(items: Vec<(String, String)>) {
-    if !items.is_empty()
-        && let Ok(mut g) = fs_discovered_queue().lock()
-    {
-        g.extend(items);
-    }
-}
-
-pub(super) fn drain_fs_discovered_tracks() -> Vec<(String, String)> {
-    fs_discovered_queue()
-        .lock()
-        .map(|mut g| std::mem::take(&mut *g))
-        .unwrap_or_default()
-}
+pub use crate::libs::scanner_telemetry::{
+    drain_fs_discovered_tracks, enqueue_fs_discovered_tracks,
+};
 
 pub(super) fn make_scanner_row_patch_json(
     u: &ScannerRowUpdate,
